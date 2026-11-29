@@ -1,8 +1,15 @@
 -- Access phase (plan §7.5, §12.3): a banned address is refused; then the conditions of
 -- the route (or else the site) in $pspm_allow are checked, and the sign-in at the site's
 -- provider: "alternative" (OR) or "required" (AND). Shared-dict lookups and, for sign-in,
--- one local subrequest to oauth2-proxy.
+-- one local subrequest to oauth2-proxy. A policy with "challenge" answers a browser that
+-- has no pass yet with the browser challenge instead of the denial (docs/browser-challenge.md).
 local pspm = require "pspm"
+-- a challenge that does not load never lets anyone in by "challenge", and never stops the other conditions
+local pow_ok, pow = pcall(require, "pow")
+if not pow_ok then
+    pow = { passed = function() return false end,
+            page = function() return ngx.exit(503) end }
+end
 local var = ngx.var
 
 -- Internal redirects (the PSPM error pages) were checked as the original request; running
@@ -71,18 +78,34 @@ end
 local allow = var.pspm_allow or ""
 local key = pspm.client_key(ip)
 local met = nil
+local challenge = false   -- complete when nothing is met: the loop then saw every condition
 for cond in allow:gmatch("[^,]+") do
     if cond == "public" then met = "public"
     elseif cond == "lan" and var.pspm_lan == "1" then met = "lan"
     elseif cond == "cleared" and pspm.cleared(var.pspm_site, key) then met = "cleared"
     elseif cond == "cert" and pspm.cert_ok(var.pspm_site) then met = "cert"
+    elseif cond == "challenge" then
+        challenge = true
+        if pow.passed(var.pspm_site, key) then met = "challenge" end
     end
     if met then break end
 end
 
+-- Nothing let the request in: the browser challenge for a browser navigation when the policy
+-- has it (everything else without a pass gets 403), otherwise the site's denial.
+local function refuse()
+    if challenge then
+        var.pspm_outcome = "challenge-needed"
+        if wants_html() then return pow.page(var.pspm_site, key) end
+        return ngx.exit(403)
+    end
+    var.pspm_outcome = "denied"
+    return pspm.deny()
+end
+
 local mode = var.pspm_signin or "none"
 if mode == "required" then
-    if not met then var.pspm_outcome = "denied"; return pspm.deny() end
+    if not met then return refuse() end
     return signin()
 end
 if met then
@@ -91,5 +114,4 @@ if met then
     return
 end
 if mode == "alternative" then return signin() end
-var.pspm_outcome = "denied"
-return pspm.deny()
+return refuse()

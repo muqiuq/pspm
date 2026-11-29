@@ -236,11 +236,14 @@ function _M.load_all()
 end
 
 -- init_by_lua: remember where the snapshots are and load them, so nginx starts with the
--- last published state even when PHP and the database are down.
-function _M.init(dir)
+-- last published state even when PHP and the database are down. The browser challenge reads
+-- its key here, in the master (root), so the workers inherit it.
+function _M.init(dir, challenge_key)
     if dir and dir ~= "" then state_dir = dir end
     local ok, err = pcall(_M.load_all)
     if not ok then ngx.log(ngx.ERR, "pspm: loading snapshots failed: ", err) end
+    local okp, perr = pcall(function() require("pow").init(challenge_key) end)
+    if not okp then ngx.log(ngx.CRIT, "pspm: the browser challenge does not load: ", perr) end
 end
 
 function _M.status()

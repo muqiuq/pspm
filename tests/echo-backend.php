@@ -18,4 +18,5 @@ match ($path) {
     default => null,
 };
 header('Content-Type: application/json');
-echo json_encode(['uri' => $_SERVER['REQUEST_URI'], 'prefix' => $_SERVER['HTTP_X_FORWARDED_PREFIX'] ?? '', 'host' => $host], JSON_UNESCAPED_SLASHES), "\n";
+echo json_encode(['uri' => $_SERVER['REQUEST_URI'], 'prefix' => $_SERVER['HTTP_X_FORWARDED_PREFIX'] ?? '', 'host' => $host,
+    'cookie' => $_SERVER['HTTP_COOKIE'] ?? ''], JSON_UNESCAPED_SLASHES), "\n";

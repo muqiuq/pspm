@@ -600,6 +600,7 @@ A policy has two parts. The first is a set of **conditions, OR-ed**: any one is 
 | `lan` | the client address is in the LAN ranges (§7.1) |
 | `cleared` | the address was cleared **for this site** through an access link (§11.1) |
 | `cert` | the client presented a **valid certificate**: verified by nginx against the CA bundle, not revoked, in scope for this site, and listed in PSPM if its CA is PSPM-managed (§13.3) |
+| `challenge` | the browser solved the **browser challenge** (a proof of work) for this site and this address: *public, with a toll*. Not with sign-in *alternative*; not for the admin UI ([browser-challenge.md](browser-challenge.md), 2026-11-29) |
 | `public` | always |
 
 The second is **sign-in** at the site's OAuth provider (§12):
@@ -620,6 +621,9 @@ The UI offers presets:
 | LAN or cleared | lan, cleared | none |
 | Cleared only | cleared | none |
 | LAN only | lan | none |
+| LAN, certificate or browser challenge | lan, cert, challenge | none |
+| LAN or browser challenge | lan, challenge | none |
+| Browser challenge | challenge | none |
 | Signed in | public | required |
 | LAN or signed in | lan | alternative |
 | Certificate and signed in | cert | required |
@@ -636,7 +640,9 @@ The UI offers presets:
 2. **`gate.lua`** (access phase): a banned address is refused (§11.2). Then the
    conditions of the route, or else of the site, are checked from `$pspm_allow` (e.g.
    `lan,cleared,cert`) and `$pspm_site`. These are shared-dict lookups only, with no disk
-   and no database. Last comes the sign-in check, if the policy has one (§12.3).
+   and no database; `challenge` checks a signed cookie. Last comes the sign-in check, if the
+   policy has one (§12.3). When nothing is met and the policy has `challenge`, a browser gets
+   the challenge page instead of the denial.
 
 ### 7.6 Validation and rendering
 
@@ -1917,6 +1923,10 @@ plain part and identical decrypted secrets (§18).
 - **Authorisation is narrow.** An access link opens one site. Certificates and sign-ins
   open the sites they are scoped to. In the firewall, all three open the web ports only
   (§14.2).
+- **The browser challenge grants nothing but its condition** (browser-challenge.md): a
+  pass is not an authorisation, opens nothing in the firewall and exempts from no block.
+  It is issued and checked in nginx with a key only root reads; anonymous traffic writes
+  no state.
 - **Deploy key:** read-only and limited to the one repository, one per box (§6.6).
 - **Audit log** for every change, including those made by scripts and imports.
 - **E-mail** goes only through the configured relay, over verified TLS. Mails carry no

@@ -1,0 +1,94 @@
+{
+    "note": "The browser challenge (docs/browser-challenge.md \u00a74.3): SHA-256, the first nonce from 0, and the MACs, checked by tests/unit/run.php (PHP), tests/nginx-check.sh (Lua) and tests/challenge-vectors.js (the page's worker).",
+    "sha256": [
+        [
+            "abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        ],
+        [
+            "",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ],
+        [
+            "00112233445566778899aabbccddeeff:0:56",
+            "00d710b9ce5aa715aedc977487c9d0e2747f8bf7722c07a79a2efddf02516d8e"
+        ],
+        [
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "d5e285683cd4efc02d021a5c62014694958901005d6f71e89e0989fac77e4072"
+        ],
+        [
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "04c26261370ee7541549d16dee320c723e3fd14671e66a099afe0a377c16888e"
+        ],
+        [
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "7ce100971f64e7001e8fe5a51973ecdfe1ced42befe7ee8d5fd6219506b5393c"
+        ],
+        [
+            "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+            "0ee964660d4956e34132b7b0f5bdc15fd0d365e26186ac9fd97a090d8d5e5508"
+        ]
+    ],
+    "solve": [
+        {
+            "salt": "00112233445566778899aabbccddeeff",
+            "index": 0,
+            "difficulty": 2,
+            "nonce": 56,
+            "hash": "00d710b9ce5aa715aedc977487c9d0e2747f8bf7722c07a79a2efddf02516d8e"
+        },
+        {
+            "salt": "00112233445566778899aabbccddeeff",
+            "index": 1,
+            "difficulty": 2,
+            "nonce": 270,
+            "hash": "001588bde916f3100808a1cd990ac5cd36b128090be3687879381e2e574124b1"
+        },
+        {
+            "salt": "00112233445566778899aabbccddeeff",
+            "index": 2,
+            "difficulty": 3,
+            "nonce": 1131,
+            "hash": "00024176be6a8304b6a4af7c2e23579fc1e8f5d833f20dcddb626e5195589a13"
+        },
+        {
+            "salt": "ffeeddccbbaa99887766554433221100",
+            "index": 0,
+            "difficulty": 1,
+            "nonce": 2,
+            "hash": "0e220aa73394a44581c25548581aa489134a304834c9a22b31bbd2930f1916c1"
+        },
+        {
+            "salt": "ffeeddccbbaa99887766554433221100",
+            "index": 9,
+            "difficulty": 3,
+            "nonce": 2579,
+            "hash": "0009064601093f12bb912923cfe99ebc4e80d43a83e98b26f33e3c0f367bb3a0"
+        },
+        {
+            "salt": "0123456789abcdef0123456789abcdef",
+            "index": 4,
+            "difficulty": 4,
+            "nonce": 41905,
+            "hash": "0000380151b0a9853468616d39966409a93412de069a658c58178abef9e4c1f8"
+        }
+    ],
+    "hmac": [
+        {
+            "key": "key",
+            "data": "The quick brown fox jumps over the lazy dog",
+            "hex": "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        },
+        {
+            "key_base64": "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=",
+            "data": "pspm-challenge-v1|aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa|203.0.113.9|00112233445566778899aabbccddeeff|4|3|1767225600|/shop/item?id=3",
+            "hex": "67a6ae7f7a813b91c3e435814ed17bff2b9cf9a4c2a0f65c9dd2e94b2f330baa"
+        },
+        {
+            "key_base64": "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=",
+            "data": "pspm-pass-v1|aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa|2001:db8:0:1::/64|1767225600",
+            "hex": "088541cddaba1f79c5bfbe8d98d525cdc59b36057d50467af7e69737b8783c2b"
+        }
+    ]
+}

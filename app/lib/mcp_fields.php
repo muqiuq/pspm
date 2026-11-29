@@ -39,7 +39,8 @@ final class McpFields
         'strip_prefix' => ['Pass the path to the backend without its prefix (/site1/x arrives as /x). Only for a prefix route that proxies, and not for /.', ['default' => false]],
         'overrides' => 'What this route sets differently from the site. A key left out takes the site\'s value.',
         'overrides.access' => 'The route\'s own access: its conditions, its sign-in, or both.',
-        'overrides.access.conditions' => ['The conditions of this route instead of the site\'s: lan, cleared, cert, public (public replaces the others).',
+        'overrides.access.conditions' => ['The conditions of this route instead of the site\'s: lan, cleared, cert, challenge, public (public replaces the others). '
+            . 'challenge does not go with the sign-in alternative.',
             ['items' => ['enum' => Validate::CONDITIONS]]],
         'overrides.access.signin' => ['The sign-in of this route instead of the site\'s, at the site\'s provider: none, alternative or required.',
             ['enum' => ['none', 'alternative', 'required']]],
@@ -67,11 +68,12 @@ final class McpFields
         'client_certs' => ['Whether nginx asks browsers for a client certificate: optional or off. The condition cert needs optional.', ['enum' => ['optional', 'off']]],
         'access' => 'Who may reach the site.',
         'access.conditions' => ['A request gets in when any of these holds: lan (an address from the LAN ranges), cleared (an address cleared by an access link), '
-            . 'cert (a client certificate from a trusted CA), public (everyone; replaces the others).', ['minItems' => 1, 'items' => ['enum' => Validate::CONDITIONS]]],
+            . 'cert (a client certificate from a trusted CA), challenge (the browser solved the browser challenge, a proof of work: anyone whose browser runs JavaScript; '
+            . 'not together with the sign-in alternative), public (everyone; replaces the others).', ['minItems' => 1, 'items' => ['enum' => Validate::CONDITIONS]]],
         'access.denied' => ['What a refused request gets: 403, 404, redirect (to denied_url) or close (the connection is closed).', ['enum' => ['403', '404', 'redirect', 'close']]],
         'access.denied_url' => ['The full http(s) URL refused requests are redirected to, when denied is redirect.', ['maxLength' => 1024]],
         'access.signin' => ['Microsoft sign-in (Entra ID) through a sign-in provider.', ['null' => false]],
-        'access.signin.mode' => ['none; alternative: a signed-in user gets in as well as those the conditions let in; required: the conditions and then the sign-in.',
+        'access.signin.mode' => ['none; alternative: a signed-in user gets in as well as those the conditions let in (not with the condition challenge); required: the conditions and then the sign-in.',
             ['enum' => ['none', 'alternative', 'required']]],
         'access.signin.provider' => ['The id of the sign-in provider (list_signin_providers), or empty. Needed when the site or one of its routes signs in; every host name must lie inside the provider\'s cookie domain.',
             ['pattern' => self::UUID_OR_EMPTY]],

@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.3.0" src="https://img.shields.io/badge/version-0.3.0-2b6cb0">
+  <img alt="Version 0.4.0" src="https://img.shields.io/badge/version-0.4.0-2b6cb0">
   <img alt="Debian 13" src="https://img.shields.io/badge/Debian-13-a81d33">
   <img alt="nginx 1.26 with Lua" src="https://img.shields.io/badge/nginx-1.26_%2B_Lua-009639">
   <img alt="PHP 8.4" src="https://img.shields.io/badge/PHP-8.4-777bb4">
@@ -92,12 +92,16 @@ opens access, tests the new configuration, switches to it atomically and rolls b
   - backends with several servers, backup servers, TLS verification and keepalive;
   - routes per path with their own backend, redirect or status, access and sign-in. An application that runs at
     `/` can sit under `/site1/`.
-- **Access policy per site and route:** *LAN*, *cleared* (an access link was visited), *client certificate* or
-  *public*; any of them lets a request in. **Sign-in with Microsoft Entra ID** comes on top (*required*) or as an
-  alternative:
+- **Access policy per site and route:** *LAN*, *cleared* (an access link was visited), *client certificate*,
+  *browser challenge* or *public*; any of them lets a request in. **Sign-in with Microsoft Entra ID** comes on top
+  (*required*) or as an alternative:
   - oauth2-proxy with sessions in Redis, re-checked at Microsoft (every hour by default);
   - allowed groups, e-mail addresses and domains per site;
   - identity headers for the backend that a client can never set itself.
+- **Browser challenge:** a proof of work in the visitor's browser before a public page, which keeps out clients that
+  do not run JavaScript (scanners, scrapers, scripts):
+  - issued and checked in nginx, without PHP or the database; the pass is a cookie bound to the site and the address;
+  - passing grants no trust, so blocks, honeypots and the AI scan still apply.
 - **Certificates:**
   - Let's Encrypt, renewed by itself;
   - an IP certificate for reaching the UI by address;
@@ -215,6 +219,7 @@ docker run --rm -v "$PWD:/src:ro" pspm-test:trixie php /src/tests/unit/run.php
 docker run --rm -v "$PWD:/src:ro" pspm-test:trixie bash /src/tests/nginx-check.sh
 bash tests/run-smoke.sh
 bash tests/screenshots.sh .tmp/screens /settings /certificates
+bash tests/challenge-browser.sh
 ```
 
 | Test | What it covers |
@@ -224,6 +229,7 @@ bash tests/screenshots.sh .tmp/screens /settings /certificates
 | `tests/run-smoke.sh` | the UI, PKI, security, export and import, against PostgreSQL 18 and Mailpit |
 | `tests/box-e2e.sh` | `install.sh` end to end in a Debian 13 box with systemd, nested Docker, real oauth2-proxy and Redis (`tests/docker/systemd`) |
 | `tests/screenshots.sh` | light and dark screenshots with Playwright; `FULL_PAGE=0` for the first screen only |
+| `tests/challenge-browser.sh` | the browser challenge in Chromium (Playwright) over HTTPS and plain HTTP; the worker against the shared vectors (`tests/challenge-vectors.js`) |
 
 ```
 app/          web UI (PHP 8.4): pages, lib (renderer, validation, PKI, sign-in, AI, …), bin, help, assets
@@ -240,7 +246,7 @@ tests/        unit, nginx, smoke, e2e        docs/      design plan and notes
 
 | | |
 |---|---|
-| **Design** | [Design plan](docs/pspm-plan.md) · [AI security](docs/security-ai-improvements.md) · [MCP connector](docs/mcp-connector.md) |
+| **Design** | [Design plan](docs/pspm-plan.md) · [AI security](docs/security-ai-improvements.md) · [MCP connector](docs/mcp-connector.md) · [Browser challenge](docs/browser-challenge.md) |
 | **In the UI** (*Help*) | [Getting started](app/help/index.md) · [Access](app/help/access.md) · [Applying, rollback, drift](app/help/applying.md) · [Sign-in with Microsoft](app/help/signin.md) · [Recovery](app/help/recovery.md) |
 
 ## Licence

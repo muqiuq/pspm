@@ -84,7 +84,8 @@ if (is_post()) {
     }
 }
 $ro = !Auth::can('admin');
-$conds = ['lan' => 'LAN', 'cleared' => 'Cleared (access link for this site)', 'cert' => 'Client certificate', 'public' => 'Public (everyone)'];
+$conds = ['lan' => 'LAN', 'cleared' => 'Cleared (access link for this site)', 'cert' => 'Client certificate',
+    'challenge' => 'Browser challenge (proof of work; see Help → Access)', 'public' => 'Public (everyone)'];
 $listenerOpts = ['all' => 'all', 'https' => 'HTTPS', 'http' => 'HTTP'];
 foreach ($form['listeners'] as $li) if (!empty($li['port'])) $listenerOpts['port:' . $li['port']] = 'port ' . $li['port'];
 

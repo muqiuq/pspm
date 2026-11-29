@@ -57,11 +57,17 @@ final class Review
     public static function reach(array $site, array $doc): string
     {
         $si = ($site['access']['signin'] ?? []) + self::NO_SIGNIN;
-        $c = implode(', ', $site['access']['conditions'] ?? []);
+        $c = self::conditions($site['access']['conditions'] ?? []);
         $providers = array_column($doc['providers'] ?? [], null, 'id');
         if ($si['mode'] === 'alternative') return "$c, or Microsoft sign-in (" . self::who($si, $providers) . ')';
         if ($si['mode'] === 'required') return "$c, and only after Microsoft sign-in (" . self::who($si, $providers) . ')';
         return $c;
+    }
+
+    /** Access conditions in words: as stored, challenge as "browser challenge" (docs/browser-challenge.md §4.9). */
+    public static function conditions(array $c): string
+    {
+        return implode(', ', array_map(fn($x) => $x === 'challenge' ? 'browser challenge' : (string)$x, $c));
     }
 
     /** Who may sign in on a site: its own limits, or else everyone the provider accepts. */
@@ -99,6 +105,12 @@ final class Review
                 $paths = implode(' ', $r['paths']);
                 $pub = in_array('public', $r['overrides']['access']['conditions'] ?? [], true);
                 if ($pub && (!$or || !in_array('public', $or['overrides']['access']['conditions'] ?? [], true))) $open($i, "site $name: route $paths is public");
+                // the browser challenge on a route that let in neither it nor everyone before (a new route: the site's)
+                $rc = $r['overrides']['access']['conditions'] ?? null;
+                if ($rc !== null && in_array('challenge', $rc, true)) {
+                    $was = $or !== null ? ($or['overrides']['access']['conditions'] ?? $o['access']['conditions'] ?? []) : ($s['access']['conditions'] ?? []);
+                    if (!array_intersect(['challenge', 'public'], $was)) $open($i, "site $name: route $paths is open to anyone who solves the browser challenge");
+                }
                 $rs = $r['overrides']['access']['signin'] ?? null;
                 if ($rs === 'alternative' && ($or['overrides']['access']['signin'] ?? null) !== 'alternative' && ($s['access']['signin']['mode'] ?? 'none') !== 'alternative') {
                     $open($i, "site $name: route $paths accepts Microsoft sign-in as an alternative");
@@ -132,7 +144,10 @@ final class Review
             }
             if ($conds($o) !== $conds($s)) {
                 $what[] = 'access ' . implode(',', $conds($o)) . ' → ' . implode(',', $conds($s));
-                if (array_diff($conds($s), $conds($o))) $open($i, "site $name accepts more: " . implode(', ', $conds($s)));
+                if ($more = array_diff($conds($s), $conds($o))) {
+                    $open($i, "site $name accepts more: " . self::conditions($conds($s))
+                        . (in_array('challenge', $more, true) && !in_array('public', $conds($o), true) ? ' (browser challenge: anyone who solves it)' : ''));
+                }
             }
             if (($o['access']['signin'] ?? self::NO_SIGNIN) !== ($s['access']['signin'] ?? self::NO_SIGNIN)) $what[] = 'sign-in';
             elseif (($o['access'] ?? null) !== ($s['access'] ?? null) && $conds($o) === $conds($s)) $what[] = 'access';

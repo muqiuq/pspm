@@ -23,7 +23,15 @@ final class Settings
     public const RUNTIME_DEFAULTS = [
         'login' => ['max_failures' => 30, 'window_secs' => 3600, 'ban_secs' => 86400],
         'firewall_enforcement' => true,
+        // the browser challenge (docs/browser-challenge.md §4.7): PBC's defaults; bounds in Validate::CHALLENGE
+        'challenge' => ['difficulty' => 4, 'count_min' => 1, 'count_max' => 5, 'ttl' => 300, 'pass_hours' => 24],
     ];
+
+    /** The browser challenge settings, within their bounds. */
+    public static function challenge(): array
+    {
+        return Validate::challenge((array)self::get('challenge'))[0];
+    }
 
     private static array $cache = [];
 

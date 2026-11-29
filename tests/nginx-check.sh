@@ -70,4 +70,195 @@ c=$(hdr /site1/cookies set-cookie | paste -sd'|' -)
 nginx -p "$strip/" -c nginx.conf -s stop
 kill "$echopid" 2>/dev/null || true
 [[ $fails == 0 ]] || { echo "$fails strip-prefix checks failed"; exit 1; }
+
+# The browser challenge (docs/browser-challenge.md §7): the Lua side against the shared vectors, then a
+# running nginx in front of the echo backend. printer.example.ch (plain HTTP) and app.example.ch (TLS,
+# extra listener 8443) have the condition challenge; printer's /api/ is public, app's /members/ requires
+# sign-in after it (no oauth2-proxy runs here: 503). Difficulty 2, 1–3 nonces.
+ch=/tmp/release-challenge
+rm -rf "$ch"; mkdir -p "$ch"
+php /src/tests/render-fixture.php "$ch" challenge >/dev/null
+cp -r /src/nginx/static "$ch/static"; cp -r /src/lua "$ch/lua"
+ngt "$ch" >/dev/null
+fails=0
+vec=/tmp/challenge-vectors; rm -rf "$vec"; mkdir -p "$vec"
+jq -r '(.sha256[] | "sha\t\(.[0])\t\(.[1])"), (.solve[] | "solve\t\(.salt)\t\(.index)\t\(.difficulty)\t\(.nonce)"),
+       (.hmac[] | "hmac\t\(.key_base64 // (.key | @base64))\t\(.data)\t\(.hex)")' /src/tests/fixtures/challenge.json >"$vec/v.tsv"
+cat >"$vec/nginx.conf" <<NGX
+worker_processes 1;
+error_log $vec/error.log warn;
+pid $vec/nginx.pid;
+load_module /usr/share/nginx/modules/ndk_http_module.so;
+load_module /usr/share/nginx/modules/ngx_http_lua_module.so;
+events {}
+http {
+    access_log off;
+    lua_package_path "$ch/lua/?.lua;;";
+    lua_shared_dict pspm_cfg 1m;
+    init_by_lua_block { require("pow").init("/nonexistent") }
+    server {
+        listen 127.0.0.1:8099;
+        location = /t {
+            content_by_lua_block {
+                local pow = require "pow"
+                local n, f = 0, 0
+                for line in io.lines("$vec/v.tsv") do
+                    local t = {}
+                    for x in (line .. "\t"):gmatch("([^\t]*)\t") do t[#t + 1] = x end
+                    local good
+                    if t[1] == "sha" then good = pow.sha256_hex(t[2]) == t[3]
+                    elseif t[1] == "solve" then
+                        local i, d, want = tonumber(t[3]), tonumber(t[4]), tonumber(t[5])
+                        good = pow.solves(t[2], i, t[5], d)
+                        for k = 0, want - 1 do if pow.solves(t[2], i, tostring(k), d) then good = false; break end end
+                    elseif t[1] == "hmac" then good = pow.hmac_hex(ngx.decode_base64(t[2]), t[3]) == t[4] end
+                    n = n + 1
+                    if not good then f = f + 1; ngx.say("FAIL lua vector: ", line) end
+                end
+                ngx.say(f == 0 and "ok" or "FAIL", " lua: ", n, " vectors")
+            }
+        }
+    }
+}
+NGX
+nginx -p "$vec/" -c "$vec/nginx.conf"
+sleep 0.5
+out=$(curl -s http://127.0.0.1:8099/t); echo "$out"; grep -q '^ok' <<<"$out" || fails=$((fails + 1))
+grep -q 'no browser challenge key in /nonexistent' "$vec/error.log" && ok "no key file: nginx logs it and uses a temporary key" || bad "no message about the missing key"
+nginx -p "$vec/" -c "$vec/nginx.conf" -s stop
+
+key=/etc/pspm/challenge.key
+install -d -m 0755 /etc/pspm
+(umask 077; openssl rand -base64 32 >"$key")
+meta() { printf '# pspm snapshot meta\n# serial %s\nchallenge_difficulty\t0\t2\nchallenge_count_min\t0\t1\nchallenge_count_max\t0\t3\n%s' "$1" "${2:-}" >/var/lib/pspm/state/meta.tsv; }
+meta 1
+php -S 127.0.0.1:8097 /src/tests/echo-backend.php >/tmp/echo-backend.log 2>&1 & echopid=$!
+nginx -p "$ch/" -c nginx.conf
+sleep 1
+P=cccccccc-cccc-4ccc-8ccc-cccccccccccc; A=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+H='Accept: text/html,application/xhtml+xml'
+sec=/var/log/nginx/pspm-security.log
+pc() { curl -s --resolve printer.example.ch:80:127.0.0.1 "$@" || true; }
+ac() { curl -sk --resolve app.example.ch:443:127.0.0.1 --resolve app.example.ch:8443:127.0.0.1 "$@" || true; }
+hv() { tr -d '\r' <"$1" | grep -i "^$2:" | head -n1 | cut -d' ' -f2- || true; }
+code() { head -n1 "$1" | cut -d' ' -f2; }
+outcome() { local i; for i in $(seq 1 20); do [[ $(tail -n1 "$sec" 2>/dev/null | jq -r .out) == "$1" ]] && return 0; sleep 0.1; done; return 1; }
+now=$(date +%s)
+pg=/tmp/ch-page.html; hd=/tmp/ch-head.txt; bd=/tmp/ch-body.txt
+post() { pc -D "$hd" -o "$bd" -X POST --data "$1" "${@:2}" http://printer.example.ch/.pspm/challenge/verify; }
+
+# 1. the page
+pc -H "$H" -D "$hd" -o "$pg" 'http://printer.example.ch/shop/item?id=3'
+[[ $(code "$hd") == 403 ]] && grep -q 'name="salt" value="[0-9a-f]\{32\}"' "$pg" && grep -q 'name="url" value="/shop/item?id=3"' "$pg" && grep -q 'name="difficulty" value="2"' "$pg" \
+    && ok "a browser without a pass gets the challenge page (403) with the return path" || bad "the page: $(code "$hd") $(head -c 300 "$pg")"
+csp=$(hv "$hd" content-security-policy)
+[[ $(hv "$hd" cache-control) == no-store && $csp == *"script-src 'self'"* && $csp == *"worker-src 'self'"* && $csp == *"default-src 'none'"* \
+    && $(hv "$hd" x-robots-tag) == noindex && $(hv "$hd" x-frame-options) == DENY ]] && ok "the page: no-store, strict CSP, noindex, no frames" || bad "page headers: $(tr -d '\r' <"$hd")"
+outcome challenge-needed && ok "security log: challenge-needed" || bad "outcome: $(tail -n1 "$sec")"
+grep -q '{{' "$pg" && bad "the page has unfilled placeholders" || ok "every placeholder of the template is filled"
+# 2. not a browser
+c=$(pc -o "$bd" -w '%{http_code}' -H 'Accept: application/json' http://printer.example.ch/x)
+[[ $c == 403 ]] && ! grep -q pspm-pow "$bd" && ok "a request that is not a browser navigation: 403 without the page" || bad "json: $c"
+# 3.–6. tampered solutions are refused (they do not use the salt up), then the right one passes, once
+body=$(php /src/tests/challenge-solve.php solve <"$pg"); cnt=$(sed -n 's/.*&count=\([0-9]*\)&.*/\1/p' <<<"$body")
+tamper() { post "$1"; [[ $(code "$hd") == 403 ]] && grep -q 'did not succeed' "$bd" && ok "refused: $2" || bad "$2: $(code "$hd")"; }
+tamper "$(php /src/tests/challenge-solve.php badnonce <"$pg")" "a nonce that is no solution"
+tamper "${body/difficulty=2/difficulty=1}" "a lower difficulty"
+tamper "${body/&count=$cnt&/&count=$((cnt + 1))&}" "another count"
+exp0=$(sed -n 's/.*&expires=\([0-9]*\)&.*/\1/p' <<<"$body")
+tamper "${body/&expires=$exp0&/&expires=$((exp0 + 1))&}" "another expiry"
+tamper "${body/url=%2Fshop%2Fitem%3Fid%3D3/url=%2Fadmin}" "another return path"
+tamper "${body/url=%2Fshop%2Fitem%3Fid%3D3/url=%2F%2Fevil.example}" "a return path to another host"
+outcome challenge-invalid && ok "security log: challenge-invalid" || bad "outcome: $(tail -n1 "$sec")"
+post "$body"
+sc=$(hv "$hd" set-cookie); cookie=${sc%%;*}
+[[ $(code "$hd") == 303 && $(hv "$hd" location) == '/shop/item?id=3' ]] && ok "the solution: 303 back to the page" || bad "solution: $(code "$hd") $(hv "$hd" location)"
+[[ $sc =~ ^_pspm_pass=v1\.[0-9]+\.[0-9a-f]{64}\;\ Path=/\;\ Max-Age=86400\;\ HttpOnly\;\ SameSite=Lax$ ]] && ok "the pass: HttpOnly, SameSite=Lax, a day; on plain HTTP without Secure" || bad "cookie: $sc"
+outcome challenge-passed && ok "security log: challenge-passed" || bad "outcome: $(tail -n1 "$sec")"
+tamper "$body" "the same solution a second time"
+# 4. the pass lets in, and never reaches the backend
+j=$(pc -H "$H" -H "Cookie: x=1; $cookie" 'http://printer.example.ch/shop/item?id=3')
+jq -e '.uri == "/shop/item?id=3" and .cookie == "x=1"' <<<"$j" >/dev/null && ok "with the pass: the backend answers, without the pass cookie" || bad "with pass: $j"
+outcome challenge && ok "security log: challenge (let in by the pass)" || bad "outcome: $(tail -n1 "$sec")"
+# 7. an expired challenge gets a new one; one valid too long is forged
+salt=$(openssl rand -hex 16); exp=$((now - 10))
+sig=$(php /src/tests/challenge-solve.php sig "$key" "$P" 127.0.0.1 "$salt" 2 1 "$exp" /landing)
+post "url=%2Flanding&salt=$salt&difficulty=2&count=1&expires=$exp&sig=$sig&nonces%5B%5D=0"
+[[ $(code "$hd") == 303 && $(hv "$hd" location) == /landing && -z $(hv "$hd" set-cookie) ]] && ok "an expired challenge: back to the page for a new one, no pass" || bad "expired: $(code "$hd")"
+outcome challenge-expired && ok "security log: challenge-expired" || bad "outcome: $(tail -n1 "$sec")"
+exp=$((now + 4000)); sig=$(php /src/tests/challenge-solve.php sig "$key" "$P" 127.0.0.1 "$salt" 2 1 "$exp" /landing)
+tamper "url=%2Flanding&salt=$salt&difficulty=2&count=1&expires=$exp&sig=$sig&nonces%5B%5D=0" "a challenge valid longer than 30 minutes"
+# 8.–9. the pass belongs to one site and one address
+st() { curl -s -o /dev/null -w '%{http_code}' "$@" || true; }
+c=$(st --interface 127.0.0.2 --resolve printer.example.ch:80:127.0.0.1 -H "$H" -H "Cookie: $cookie" -H 'X-Forwarded-For: 127.0.0.1' http://printer.example.ch/)
+[[ $c == 403 ]] && ok "the pass from another address (X-Forwarded-For changes nothing): challenged again" || bad "other address: $c"
+c=$(ac -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: $cookie" https://app.example.ch/)
+[[ $c == 403 ]] && ok "the pass of one site on another: challenged again" || bad "other site: $c"
+pv() { php /src/tests/challenge-solve.php pass "$key" "$P" 127.0.0.1 "$1"; }
+for t in "expired:$((now - 5))" "beyond the lifetime:$((now + 2 * 86400))"; do
+    c=$(pc -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: _pspm_pass=$(pv "${t#*:}")" http://printer.example.ch/)
+    [[ $c == 403 ]] && ok "a pass ${t%%:*}: challenged again" || bad "pass ${t%%:*}: $c"
+done
+e=${cookie#_pspm_pass=v1.}; e=${e%%.*}
+c=$(pc -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: ${cookie/v1.$e./v1.$((e - 1)).}" http://printer.example.ch/)
+[[ $c == 403 ]] && ok "a pass with a changed expiry: challenged again" || bad "changed expiry: $c"
+later=$(pv $((now + 7200)))
+c=$(pc -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: a=1; _pspm_pass=bogus; _pspm_pass=$later" http://printer.example.ch/)
+[[ $c == 200 ]] && ok "a pass signed with the key: let in (also behind a cookie of the same name)" || bad "minted pass: $c"
+c=$(pc -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: x_pspm_pass=$later" http://printer.example.ch/)
+[[ $c == 403 ]] && ok "a cookie whose name only ends in _pspm_pass is no pass" || bad "x_pspm_pass: $c"
+pg2=/tmp/ch-page2.html
+pc -H "$H" -H 'X-Forwarded-For: 203.0.113.9' -o "$pg2" http://printer.example.ch/
+post "$(php /src/tests/challenge-solve.php solve <"$pg2")" -H 'X-Forwarded-For: 203.0.113.9'
+c2=$(hv "$hd" set-cookie); c2=${c2%%;*}
+[[ $(code "$hd") == 303 ]] && [[ $(pc -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: $c2" http://printer.example.ch/) == 200 ]] \
+    && ok "X-Forwarded-For: the challenge and the pass stay bound to the peer address" || bad "xff: $(code "$hd")"
+# 12. a public route on a challenged site
+j=$(pc -H "$H" http://printer.example.ch/api/x); jq -e '.uri == "/api/x"' <<<"$j" >/dev/null && ok "a public route: no challenge" || bad "public route: $j"
+# assets: public, the template is not among them
+c=$(pc -D "$hd" -o "$bd" -w '%{http_code}' http://printer.example.ch/.pspm/challenge/worker.js)
+[[ $c == 200 && $(hv "$hd" content-type) == *javascript* && $(hv "$hd" x-content-type-options) == nosniff ]] && grep -q 'function sha256' "$bd" \
+    && ok "the worker is served without a pass" || bad "worker.js: $c $(hv "$hd" content-type)"
+c=$(pc -o "$bd" -w '%{http_code}' --path-as-is -H "$H" 'http://printer.example.ch/.pspm/challenge/../challenge-page.html')
+! grep -q '{{salt}}' "$bd" && ok "the page template is not served as a file ($c)" || bad "template served"
+c=$(pc -o /dev/null -w '%{http_code}' -X GET http://printer.example.ch/.pspm/challenge/verify)
+[[ $c == 405 ]] && ok "verify takes POST only" || bad "GET verify: $c"
+# 11. TLS: the pass is Secure, counts on the extra listener; with required sign-in the challenge comes first
+apg=/tmp/ch-app.html
+ac -H "$H" -o "$apg" -w '' https://app.example.ch/members/x
+grep -q 'name="salt"' "$apg" && ok "sign-in required after the challenge: the challenge first" || bad "members page"
+ac -D "$hd" -o "$bd" -X POST --data "$(php /src/tests/challenge-solve.php solve <"$apg")" https://app.example.ch/.pspm/challenge/verify
+asc=$(hv "$hd" set-cookie); acookie=${asc%%;*}
+[[ $(code "$hd") == 303 && $asc == *'; Secure' ]] && ok "on HTTPS the pass is Secure" || bad "https pass: $asc"
+c=$(ac -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: $acookie" https://app.example.ch/members/x)
+[[ $c == 503 ]] && outcome signin-unavailable && ok "with the pass, the sign-in check follows (no oauth2-proxy here: 503)" || bad "members with pass: $c"
+j=$(ac -H "$H" -H "Cookie: $acookie" https://app.example.ch:8443/x)
+jq -e '.uri == "/x"' <<<"$j" >/dev/null && ok "the pass counts on the site's extra listener too" || bad "8443: $j"
+# 15. a shorter lifetime ends longer passes at once
+meta 2 "$(printf 'challenge_pass\t0\t3600')"
+curl -s -o /dev/null http://127.0.0.1:9080/pspm-sync
+c=$(pc -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: _pspm_pass=$later" http://printer.example.ch/)
+[[ $c == 403 ]] && ok "a shorter pass lifetime in the snapshot: a longer pass no longer counts" || bad "shorter lifetime: $c"
+# 16. without the key file: a temporary key, the challenge works, passes signed with the file's key end
+nginx -p "$ch/" -c nginx.conf -s stop; sleep 0.5
+mv "$key" "$key.off"
+nginx -p "$ch/" -c nginx.conf; sleep 1
+grep -q 'no browser challenge key in /etc/pspm/challenge.key' /var/log/nginx/error.log && ok "no key file: nginx starts and says so" || bad "no key message"
+c=$(pc -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: $cookie" http://printer.example.ch/)
+pc -H "$H" -o "$pg" http://printer.example.ch/; post "$(php /src/tests/challenge-solve.php solve <"$pg")"
+[[ $c == 403 && $(code "$hd") == 303 ]] && ok "with the temporary key: old passes end, solving works" || bad "temporary key: $c $(code "$hd")"
+mv "$key.off" "$key"
+# 13. the verify endpoint's rate limit (last: it uses up the burst of 127.0.0.3)
+n429=0
+for i in $(seq 1 45); do
+    c=$(curl -s -o /dev/null -w '%{http_code}' --interface 127.0.0.3 --resolve printer.example.ch:80:127.0.0.1 -X POST --data x=1 http://printer.example.ch/.pspm/challenge/verify || true)
+    [[ $c == 429 ]] && n429=$((n429 + 1))
+done
+[[ $n429 -gt 0 ]] && ok "the verify endpoint is rate-limited ($n429 of 45 answered 429)" || bad "no 429"
+nginx -p "$ch/" -c nginx.conf -s stop
+kill "$echopid" 2>/dev/null || true
+# what install.sh's verify step refuses after a reload (installer/apply.sh, verify_release)
+lerr=$(grep -E '\[(emerg|alert|crit)\]|lua (entry thread aborted|runtime error)' /var/log/nginx/error.log || true)
+[[ -z $lerr ]] && ok "the error log has no Lua runtime error and nothing critical" || bad "error.log: $(head -n3 <<<"$lerr")"
+[[ $fails == 0 ]] || { echo "$fails browser challenge checks failed"; exit 1; }
 echo "--- files"; (cd "$rel" && find . -type f | sort | grep -v -e '^./static' -e '^./lua')

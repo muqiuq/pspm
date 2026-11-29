@@ -49,6 +49,8 @@ cmd_doctor() {
     DOCTOR_HINT="journalctl -u $FPM_SERVICE"; check "php-fpm is running" err systemctl is-active -q "$FPM_SERVICE"
     DOCTOR_HINT="docker logs pspm-postgres"; check "PostgreSQL is healthy" err sh -c "[ \"\$(docker inspect -f '{{.State.Health.Status}}' pspm-postgres)\" = healthy ]"
     DOCTOR_HINT="curl http://127.0.0.1:9080/healthz"; check "the UI answers /healthz" err sh -c '[ "$(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:9080/healthz)" = 200 ]'
+    DOCTOR_HINT="run install.sh (it creates the key; nginx uses a temporary one until then)"
+    check "the browser challenge key exists, root only" warn sh -c "[ -s $ETC/challenge.key ] && [ \"\$(stat -c '%U:%a' $ETC/challenge.key)\" = root:600 ]"
     DOCTOR_HINT="systemctl enable --now certbot.timer"; check "certificate renewal timer is active" err systemctl is-active -q certbot.timer
     local f exp days
     for f in /etc/letsencrypt/live/*/cert.pem; do

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Checking your browser</title>
+<link rel="stylesheet" href="/.pspm/challenge/challenge.css">
+<script src="/.pspm/challenge/challenge.js" defer></script>
+</head><body><main>
+<h1>Checking your browser</h1>
+<div class="pspm-spinner" aria-hidden="true"></div>
+<p id="pspm-status" role="status" aria-live="polite">This takes a moment. You will be forwarded automatically.</p>
+<noscript><p class="pspm-error">This site needs JavaScript to check your browser.</p></noscript>
+<p id="pspm-error" class="pspm-error" hidden></p>
+<p><button id="pspm-retry" class="pspm-button" type="button" hidden>Try again</button></p>
+<form id="pspm-pow" method="post" action="/.pspm/challenge/verify">
+<input type="hidden" name="url" value="{{url}}">
+<input type="hidden" name="salt" value="{{salt}}">
+<input type="hidden" name="difficulty" value="{{difficulty}}">
+<input type="hidden" name="count" value="{{count}}">
+<input type="hidden" name="expires" value="{{expires}}">
+<input type="hidden" name="sig" value="{{sig}}">
+</form>
+</main><small>PSPM</small></body></html>

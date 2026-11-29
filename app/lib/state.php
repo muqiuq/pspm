@@ -78,6 +78,13 @@ final class State
                 $add('unknown_threshold', null, (string)(int)($u['threshold'] ?? 5));
                 $add('unknown_window', null, (string)(int)($u['window'] ?? 3600));
                 $add('traps_enabled', null, Traps::enabled() ? '1' : '0');
+                // the browser challenge (docs/browser-challenge.md §4.7); lua/pow.lua clamps them again
+                $ch = Settings::challenge();
+                $add('challenge_difficulty', null, (string)$ch['difficulty']);
+                $add('challenge_count_min', null, (string)$ch['count_min']);
+                $add('challenge_count_max', null, (string)$ch['count_max']);
+                $add('challenge_ttl', null, (string)$ch['ttl']);
+                $add('challenge_pass', null, (string)($ch['pass_hours'] * 3600));
                 // firewall enforcement for the agent (plan §14.7)
                 write_atomic(PSPM_STATE . '/firewall.conf', 'enforce=' . (Settings::get('firewall_enforcement') ? '1' : '0') . "\n", 0644);
                 break;

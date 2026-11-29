@@ -46,6 +46,29 @@ grep -q "upstream sent too big header" /var/log/nginx/error.log && ok "that 502 
 pp bigheader 64 >/dev/null && /opt/pspm/install.sh apply --yes >/root/apply-big2.out 2>&1
 grep -q "~ backend big: response header buffer 16k → 64k" /root/apply-big2.out && ok "the review names the buffer change" || bad "review: $(grep 'backend big' /root/apply-big2.out)"
 c=$(big 40000); [[ $c == 200 ]] && ok "40 KB response header with the backend set to 64k: 200" || bad "40 KB header, 64k buffer: $c"
+# the browser challenge (docs/browser-challenge.md): the key from install.sh, a site with the condition,
+# the default difficulty, and a pass that outlives a reload and a restart (the key is on disk)
+[[ $(stat -c '%U:%a' /etc/pspm/challenge.key 2>&1) == root:600 ]] && ok "the browser challenge key: created by install.sh, root only" || bad "challenge key: $(stat -c '%U:%a' /etc/pspm/challenge.key 2>&1)"
+doc=$(/opt/pspm/install.sh doctor 2>&1)   # doctor exits 1 on problems the box has anyway (the clock)
+grep -q '✓.*the browser challenge key exists, root only' <<<"$doc" && ok "doctor: the browser challenge key" || bad "doctor: $(grep -i challenge <<<"$doc")"
+made=$(pp challenge) && /opt/pspm/install.sh apply --yes >/root/apply-challenge.out 2>&1
+if [[ $made == created ]]; then
+    grep -q 'OPENS: new site pow.pspm.test, reachable by: browser challenge' /root/apply-challenge.out && ok "the review: OPENS new site pow.pspm.test, reachable by: browser challenge" \
+        || bad "challenge review: $(grep -E 'OPENS|pow' /root/apply-challenge.out)"
+else ok "challenge: pow.pspm.test exists from an earlier run (its review was checked then)"; fi
+pw() { curl -s --resolve pow.pspm.test:80:127.0.0.1 "$@"; }
+c=$(pw -H 'Accept: text/html' -o /tmp/pow.html -w '%{http_code}' 'http://pow.pspm.test/signin-oidc?x=1')
+[[ $c == 403 ]] && grep -q 'name="difficulty" value="4"' /tmp/pow.html && ok "challenge: the page, at PBC's default difficulty 4" || bad "challenge page: $c"
+pw -D /tmp/pow.h -o /dev/null -X POST --data "$(php /src/tests/challenge-solve.php solve </tmp/pow.html)" http://pow.pspm.test/.pspm/challenge/verify
+pc=$(tr -d '\r' </tmp/pow.h | sed -n 's/^[Ss]et-[Cc]ookie: \([^;]*\).*/\1/p')
+[[ $(head -n1 /tmp/pow.h | cut -d' ' -f2) == 303 && $pc == _pspm_pass=* ]] && ok "challenge: solved, the pass is set" || bad "challenge solve: $(head -n1 /tmp/pow.h)"
+pj() { pw -H 'Accept: text/html' -H "Cookie: o=1; $pc" 'http://pow.pspm.test/signin-oidc?x=1'; }
+jq -e '.cookie == "o=1"' <<<"$(pj)" >/dev/null && ok "challenge: with the pass the backend answers, without the pass cookie" || bad "challenge with pass: $(pj)"
+systemctl reload nginx; sleep 1
+jq -e '.cookie == "o=1"' <<<"$(pj)" >/dev/null && ok "challenge: the pass outlives a reload" || bad "challenge after reload: $(pj)"
+systemctl restart nginx; sleep 2
+jq -e '.cookie == "o=1"' <<<"$(pj)" >/dev/null && ok "challenge: the pass outlives a restart (the key is on disk)" || bad "challenge after restart: $(pj)"
+grep -q 'no browser challenge key' /var/log/nginx/error.log && bad "nginx logged a missing challenge key" || ok "challenge: nginx found its key"
 # an application with its own sign-in on sso.pspm.test (sign-in required): Microsoft's form POST
 # to /signin-oidc comes without PSPM's cookie (SameSite=Lax) and must reach the application
 cb() { curl -sk --resolve sso.pspm.test:443:127.0.0.1 "$@"; }

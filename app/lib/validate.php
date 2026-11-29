@@ -8,7 +8,10 @@ declare(strict_types=1);
  */
 final class Validate
 {
-    public const CONDITIONS = ['lan', 'cleared', 'cert', 'public'];
+    public const CONDITIONS = ['lan', 'cleared', 'cert', 'challenge', 'public'];
+    /** The browser challenge lets in anyone who solves it (docs/browser-challenge.md §4.1). */
+    public const CHALLENGE_ALTERNATIVE = 'The browser challenge lets in anyone who solves it, so sign-in as an alternative would never be asked. '
+        . 'Use sign-in required (solve, then sign in), or none.';
     public const RESERVED_PORTS = [80, 443, 9443, 9080];
     public const HEADER_VALUE_TYPES = ['text', 'client_addr', 'scheme', 'host', 'request_id', 'client_cert_fp'];
     public const PRESETS = [
@@ -18,8 +21,45 @@ final class Validate
         'lan_cleared'    => ['LAN or cleared', ['lan', 'cleared']],
         'cleared'        => ['Cleared only', ['cleared']],
         'lan'            => ['LAN only', ['lan']],
+        'lan_cert_challenge' => ['LAN, certificate or browser challenge', ['lan', 'cert', 'challenge']],
+        'lan_challenge'  => ['LAN or browser challenge', ['lan', 'challenge']],
+        'challenge'      => ['Browser challenge', ['challenge']],
         'public'         => ['Public', ['public']],
     ];
+
+    /**
+     * The browser challenge (docs/browser-challenge.md §4.7): runtime settings, name => [min, max,
+     * default]. lua/pow.lua clamps to the same bounds (its pass is in seconds, pass_hours here).
+     */
+    public const CHALLENGE = [
+        'difficulty' => [1, 6, 4],
+        'count_min'  => [1, 10, 1],
+        'count_max'  => [1, 10, 5],
+        'ttl'        => [60, 1800, 300],
+        'pass_hours' => [1, 720, 24],
+    ];
+
+    /** The challenge settings within their bounds; a value out of bounds keeps the default and gets an error. @return array{0: array, 1: array} */
+    public static function challenge(array $in): array
+    {
+        $out = []; $e = [];
+        foreach (self::CHALLENGE as $k => [$min, $max, $default]) {
+            $v = self::int($in[$k] ?? $default, $min, $max);
+            if ($v === null) { $e["challenge_$k"] = "{$min}–{$max}."; $v = $default; }
+            $out[$k] = $v;
+        }
+        if ($out['count_max'] < $out['count_min']) { $e['challenge_count_max'] = 'At least the lower count.'; $out['count_max'] = $out['count_min']; }
+        return [$out, $e];
+    }
+
+    /** The solving time of $hashes SHA-256 on one laptop core (the page's worker: about 2.5 million per second, measured). */
+    public static function challengeSeconds(float $hashes): string
+    {
+        $s = $hashes / 2_500_000;
+        if ($s < 1) return sprintf('%.1f s', max(0.1, $s));
+        if ($s < 90) return sprintf('%d s', (int)round($s));
+        return sprintf('%d min', (int)round($s / 60));
+    }
 
     // ---------------------------------------------------------------- primitives
 
@@ -383,6 +423,12 @@ final class Validate
             if (($route['overrides']['access']['signin'] ?? 'none') !== 'none' && $s['access']['signin']['provider'] === '') {
                 $e["routes.$i.signin"] = 'This route signs in: choose the provider under "Sign-in with Microsoft" (the site\'s own sign-in can stay none).';
             }
+            // a route with access of its own: its conditions and sign-in, each falling back to the site's
+            $ra = $route['overrides']['access'] ?? null;
+            if ($ra !== null && in_array('challenge', $ra['conditions'] ?? $s['access']['conditions'], true)
+                && ($ra['signin'] ?? $s['access']['signin']['mode']) === 'alternative') {
+                $e["routes.$i.access.conditions"] = self::CHALLENGE_ALTERNATIVE;
+            }
             if (isset($o['max_body']) && trim((string)$o['max_body']) !== '') {
                 $route['overrides']['max_body'] = self::size((string)$o['max_body']) ?? '';
                 if ($route['overrides']['max_body'] === '') $e["routes.$i.max_body"] = 'e.g. 10m or 0.';
@@ -437,6 +483,7 @@ final class Validate
             foreach (['groups', 'emails', 'domains'] as $k) $sg[$k] = array_values(array_unique($sg[$k]));
             if (!$sg['pass_token']) $sg['headers'] = array_values(array_diff($sg['headers'], ['X-Forwarded-Access-Token']));
             if ($sg['mode'] !== 'none' && $sg['provider'] === '') $e['signin.provider'] = 'Choose the sign-in provider.';
+            if ($sg['mode'] === 'alternative' && in_array('challenge', $conds, true)) $e['conditions'] = self::CHALLENGE_ALTERNATIVE;
             $a['signin'] = $sg;
             $a['denied'] = self::enum($in['denied'] ?? '403', ['403', '404', 'redirect', 'close']) ?? '403';
             $a['denied_url'] = '';

@@ -55,6 +55,21 @@ if ($step === 'setup') {
     [$rid, $errs] = Revisions::commit("big headers: {$kb}k");
     if ($errs) throw new RuntimeException(implode('; ', $errs));
     echo "revision $rid committed\n";
+} elseif ($step === 'challenge') {
+    // the browser challenge (docs/browser-challenge.md): pow.pspm.test, plain HTTP, condition challenge, backend "big"
+    $new = !DB::val("SELECT 1 FROM site_hosts WHERE host = 'pow.pspm.test'");
+    if ($new) {
+        $bid = (string)DB::val("SELECT id FROM backends WHERE name = 'big'");
+        $in = Validate::defaultSite();
+        $in['hosts'] = ['pow.pspm.test']; $in['proxy']['backend'] = $bid; $in['access']['conditions'] = ['challenge']; $in['tls']['mode'] = 'none';
+        [$s, $e] = Validate::site($in, [$bid]);
+        if ($e) throw new RuntimeException(json_encode($e));
+        [, $err] = Model::saveSite(null, $s, null);
+        if ($err) throw new RuntimeException($err);
+    }
+    [$rid, $errs] = Revisions::commit('browser challenge');
+    if ($errs) throw new RuntimeException(implode('; ', $errs));
+    echo $new ? "created\n" : "exists\n";
 } elseif ($step === 'owncallback') {
     // an application with its own Microsoft sign-in behind sso.pspm.test (sign-in required): its
     // callbacks pass without PSPM's sign-in, to backend "big" (tests/box-backend.php echoes the headers); "off" removes the route

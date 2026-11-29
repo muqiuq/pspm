@@ -153,6 +153,13 @@ phase_users_dirs() {
         info "Generated the application key ($ETC/app.key)"
     fi
     chown root:pspm "$ETC/db.env" "$ETC/app.key"; chmod 0640 "$ETC/db.env" "$ETC/app.key"
+    # The browser challenge's key (PBC's POW_SECRET, docs/browser-challenge.md §4.5): read by nginx's
+    # master as root, never by the UI. A new one ends every pass: delete it and run install.sh.
+    if [[ ! -f $ETC/challenge.key ]]; then
+        (umask 077; openssl rand -base64 32 >"$ETC/challenge.key")
+        info "Generated the browser challenge key ($ETC/challenge.key)"
+    fi
+    chown root:root "$ETC/challenge.key"; chmod 0600 "$ETC/challenge.key"
 
     write_if_changed "$ETC/pspm.conf" 0644 "# Install-time facts, written by install.sh (not secret).
 BOX_FQDN=$(hostname -f 2>/dev/null || hostname)

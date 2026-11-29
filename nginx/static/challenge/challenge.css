@@ -1,0 +1,12 @@
+/* The browser challenge page (docs/browser-challenge.md §4.6): the look of PSPM's error pages. */
+body{font-family:system-ui,sans-serif;max-width:36rem;margin:12vh auto;padding:0 1rem;color:#222;background:#fff}
+h1{font-size:1.4rem}p{color:#555}small{color:#999}
+[hidden]{display:none!important}
+.pspm-error{color:#a61b1b}
+.pspm-button{display:inline-block;font:inherit;padding:.4rem 1rem;border:1px solid #888;border-radius:.3rem;background:#f4f4f4;color:#222;text-decoration:none;cursor:pointer}
+.pspm-spinner{width:2rem;height:2rem;margin:1.5rem 0;border:.25rem solid #ccc;border-top-color:#2b6cb0;border-radius:50%;animation:pspm-spin .9s linear infinite}
+.pspm-done .pspm-spinner{display:none}
+@keyframes pspm-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.pspm-spinner{animation-duration:3s}}
+@media (prefers-color-scheme:dark){body{background:#16181b;color:#eee}p{color:#bbb}small{color:#777}.pspm-error{color:#f08080}
+  .pspm-button{background:#25282c;color:#eee;border-color:#555}.pspm-spinner{border-color:#444;border-top-color:#63a4ff}}

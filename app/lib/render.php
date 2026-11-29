@@ -53,6 +53,7 @@ final class Renderer
             'modules' => ['/usr/share/nginx/modules/ndk_http_module.so', '/usr/share/nginx/modules/ngx_http_lua_module.so']];
         $this->facts['paths'] += ['app_public' => '/srv/pspm/app/current/public', 'app_assets' => '/srv/pspm/app/current/assets',
             'php_socket' => '/run/php/pspm-fpm.sock', 'acme_root' => '/var/www/acme', 'state_dir' => '/var/lib/pspm/state',
+            'challenge_key' => '/etc/pspm/challenge.key',
             'ip_cert' => '/etc/pspm/tls/ip.crt', 'ip_key' => '/etc/pspm/tls/ip.key'];
         $this->summary['revision'] = $revision['id'] ?? null;
     }
@@ -161,7 +162,8 @@ final class Renderer
     {
         $o = "# Generated from the global settings.\n";
         $o .= "lua_package_path \"\${prefix}lua/?.lua;;\";\n";
-        $o .= "init_by_lua_block {\n    require(\"pspm\").init(" . $this->luaStr($this->facts['paths']['state_dir']) . ")\n}\n\n";
+        $o .= "init_by_lua_block {\n    require(\"pspm\").init(" . $this->luaStr($this->facts['paths']['state_dir']) . ', '
+            . $this->luaStr($this->facts['paths']['challenge_key']) . ")\n}\n\n";
         $o .= "geo \$pspm_lan {\n    default 0;\n";
         foreach ($g['lan_ranges'] as $r) $o .= "    $r 1;\n";
         $o .= "}\n\n";
@@ -391,6 +393,7 @@ final class Renderer
         $taken = [];
         foreach ($s['routes'] as $r) if ($on($r)) foreach ($r['paths'] as $p) $taken[$p] = true;
         $o = '';
+        $challenge = false;   // a route served here can answer with the browser challenge
         foreach ($s['routes'] as $r) {
             if (!$on($r)) continue;
             $strip = !empty($r['strip_prefix']) && $r['match'] === 'prefix' && $r['action'] === 'proxy';   // older revisions have no value
@@ -398,6 +401,8 @@ final class Renderer
                 if ($onlyExplicit && $path === '/' && $r['match'] === 'prefix') continue;   // "/" is already the redirect/503
                 $loc = $r['match'] === 'exact' ? "= $path" : ($path === '/' ? '/' : "^~ $path");
                 $cut = $strip && $path !== '/' && str_ends_with($path, '/') ? $path : null;
+                // status and redirect answer with "return", before the gate; acme_proxy is public
+                $challenge = $challenge || ($r['action'] === 'proxy' && in_array('challenge', self::routeConditions($s, $r), true));
                 $o .= "    location $loc {\n" . $this->routeBody($s, $g, $r, $listener, $cut) . "    }\n";
                 if ($cut !== null && !isset($taken[$base = rtrim($cut, '/')])) {
                     // With the access of the route, and answered in the content phase: "return" would answer in
@@ -409,7 +414,29 @@ final class Renderer
                 }
             }
         }
-        return $o;
+        // the page's script, worker and style, and the verification, on every listener that can challenge;
+        // without them the page's own files would be challenged
+        return $challenge ? $this->challengeLocation() . $o : $o;
+    }
+
+    /** The conditions a route is checked against: its own, or else the site's. */
+    public static function routeConditions(array $s, array $r): array
+    {
+        return $r['overrides']['access']['conditions'] ?? $s['access']['conditions'] ?? [];
+    }
+
+    /**
+     * The browser challenge (docs/browser-challenge.md §4.3, §4.6): /.pspm/challenge/ serves the
+     * page's static files; /.pspm/challenge/verify checks a solution (lua/challenge.lua). Both public
+     * and outside the sign-in, so a site that requires sign-in challenges before it.
+     */
+    private function challengeLocation(): string
+    {
+        return "    location ^~ /.pspm/challenge/ {\n        set \$pspm_allow public;\n        set \$pspm_signin none;\n        alias static/challenge/;\n"
+             . "        expires 1h;\n        add_header X-Content-Type-Options nosniff always;\n        access_log off;\n    }\n"
+             . "    location = /.pspm/challenge/verify {\n        set \$pspm_allow public;\n        set \$pspm_signin none;\n"
+             . "        limit_req zone=pspm_challenge burst=30 nodelay;\n        client_max_body_size 8k;\n        client_body_buffer_size 8k;\n"
+             . "        content_by_lua_file lua/challenge.lua;\n    }\n";
     }
 
     /** The access of a route that overrides the site's: the "set" lines for its location (empty: the site's). */

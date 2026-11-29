@@ -136,7 +136,9 @@ final class SecScan
             $path = strtolower(substr((string)($d['nuri'] ?? $d['uri'] ?? '/'), 0, 200));
             $site = (string)($d['site'] ?? '');
             $host = strtolower((string)($d['host'] ?? ''));
-            $denied = in_array($out, ['denied', 'banned', 'blocked', 'signin-denied'], true) || str_starts_with($out, 'trap');
+            // a tampered or replayed browser challenge counts as denied; its page (403) and an expired one do not (docs/browser-challenge.md §4.8)
+            $denied = in_array($out, ['denied', 'banned', 'blocked', 'signin-denied', 'challenge-invalid'], true) || str_starts_with($out, 'trap');
+            $challenged = $out === 'challenge-needed' || $out === 'challenge-expired';
             $unknown = str_starts_with($out, 'unknown');
             // fast pass: blocks nginx already placed
             if (preg_match('/^trap:(\d+)$/', $out, $m)) { $fastBlocks[$key] = ['trap', "honeypot hit: $host$path (trap {$m[1]})"]; $trapHits[(int)$m[1]] = ($trapHits[(int)$m[1]] ?? 0) + 1; }
@@ -198,12 +200,15 @@ final class SecScan
                 unset($b);
             }
             // attack paths: refused requests and what the backends answered (trap evidence)
-            if ($host !== '' && ($denied || $unknown || in_array($st, [403, 404, 410, 429, 444], true) || $ust > 0)) {
+            // The challenge page answers 403 on every page of a challenged site, landing pages too: it counts
+            // as refused only on a path that looks like an exploit, so trap mining never learns a site's pages.
+            $refused = $denied || $unknown || (in_array($st, [403, 404, 410, 429, 444], true) && (!$challenged || $tags));
+            if ($host !== '' && ($refused || $ust > 0)) {
                 $day = gmdate('Y-m-d', $ts);
                 $p = &$paths["$host|$path|$day"];
                 $p ??= ['total' => 0, 'refused' => 0, 'ust' => [], 'ips' => []];
                 $p['total']++;
-                if ($denied || $unknown || in_array($st, [403, 404, 410, 429, 444], true)) $p['refused']++;
+                if ($refused) $p['refused']++;
                 if ($ust > 0) $p['ust'][(string)$ust] = ($p['ust'][(string)$ust] ?? 0) + 1;
                 if (count($p['ips']) < 50) $p['ips'][$key] = true;
                 unset($p);

@@ -5,6 +5,7 @@
 // callbacks pass without it (a route that overrides only the sign-in).
 // "strip": printer.example.ch passes /site1/, /site2/ and /site3/ to an application at / (without the prefix);
 // the site is protected (LAN only), /site1/ /site2/ and /other/ are public, /site3/ keeps the site's access.
+// "challenge": printer.example.ch and app.example.ch with the browser challenge, in front of the echo backend.
 declare(strict_types=1);
 putenv('PSPM_ETC=/nonexistent');
 require __DIR__ . '/../app/lib/bootstrap.php';
@@ -37,6 +38,30 @@ if (($argv[2] ?? '') === 'strip') {
         $s['routes'][] = $route('rsite2', '/site2/', ['conditions' => ['public']], true);
         $s['routes'][] = $route('rsite3', '/site3/', [], true);
         $s['routes'][] = $route('rother', '/other/', ['conditions' => ['public']], false);
+    }
+    unset($s);
+}
+if (($argv[2] ?? '') === 'challenge') {
+    // the browser challenge (docs/browser-challenge.md §7), in front of tests/echo-backend.php:
+    // printer.example.ch (plain HTTP) and app.example.ch (TLS, extra listeners 8443 and 8080) have the
+    // condition challenge; printer's /api/ is public; app's /members/ requires sign-in after it.
+    $echo = '33333333-3333-4333-8333-333333333333';
+    $doc['backends'][] = ['id' => $echo, 'name' => 'echo', 'protocol' => 'http', 'tls_verify' => 'off', 'tls_name' => '', 'custom_ca' => '', 'keepalive' => 4,
+        'servers' => [['addr' => '127.0.0.1:8097', 'weight' => 1, 'backup' => false, 'max_fails' => 1, 'fail_timeout' => 10]]];
+    $route = fn(string $id, string $path, array $access) => ['id' => $id, 'match' => 'prefix', 'paths' => [$path], 'listeners' => ['all'],
+        'action' => 'proxy', 'status' => 404, 'redirect_url' => '', 'redirect_code' => 302, 'overrides' => $access ? ['access' => $access] : []];
+    foreach ($doc['sites'] as &$s) {
+        if ($s['hosts'][0] === 'printer.example.ch') {
+            $s['access']['conditions'] = ['challenge'];
+            $s['proxy']['backend'] = $echo;
+            $s['routes'][] = $route('rapi', '/api/', ['conditions' => ['public']]);
+        }
+        if ($s['hosts'][0] === 'app.example.ch') {
+            $s['access']['conditions'] = ['challenge'];
+            $s['access']['signin']['mode'] = 'none';
+            $s['proxy']['backend'] = $echo;
+            $s['routes'][] = $route('rmem', '/members/', ['signin' => 'required']);
+        }
     }
     unset($s);
 }

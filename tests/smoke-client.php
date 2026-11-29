@@ -115,10 +115,13 @@ check($c === 200 && str_contains($b, 'applied with install.sh') && str_contains(
     'settings: configuration and runtime sections');
 $runtime = ['action' => 'runtime', 'max_failures' => '7', 'window_mins' => '15', 'ban_hours' => '2',
     'traps_enabled' => '1', 'pki_strict' => '1', 'ai_authorised' => '1', 'smtp_port' => '587', 'smtp_security' => 'starttls', 'ai_daily_cap' => '200', 'ai_aggressiveness' => '0.5',
-    'reaction_hours' => '24', 'unknown_threshold' => '5', 'unknown_window' => '60', 'authorised_days' => '30', 'behaviour_hours' => '12'];
+    'reaction_hours' => '24', 'unknown_threshold' => '5', 'unknown_window' => '60', 'authorised_days' => '30', 'behaviour_hours' => '12',
+    'challenge_difficulty' => '5', 'challenge_count_max' => '', 'challenge_pass_hours' => '12'];
 [$c, , $loc] = req('POST', '/settings', ['_csrf' => csrf($b)] + $runtime);
 [, $b] = req('GET', '/settings');
 check($c === 303 && str_contains($b, 'name="max_failures" value="7"') && str_contains($b, 'name="ban_hours" value="2"'), 'settings: sign-in protection is saved with the runtime settings');
+check(str_contains($b, 'name="challenge_difficulty" value="5"') && str_contains($b, 'name="challenge_pass_hours" value="12"') && str_contains($b, 'name="challenge_count_max" value="5"'),
+    'settings: the browser challenge is saved with them; a field left empty keeps its value');
 check(str_contains($b, 'name="behaviour_hours" value="12"'), 'settings: behaviour search every 12 hours by default');
 check(str_contains($b, 'name="ai_aggressiveness" value="0.5"') && str_contains($b, 'only after, within 24 hours, 10 requests by IP address') && str_contains($b, 'blocks from confidence 0.85'),
     'settings: blocking aggressiveness 0.5 by default, with what it means now');

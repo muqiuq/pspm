@@ -76,6 +76,12 @@ if (is_post() && in_array(post('action'), ['runtime', 'test_mail'], true)) {
     Settings::set('trust', ['authorised_days' => Validate::int(post('authorised_days'), 1, 365) ?? 30]);
     Settings::set('behaviour', ['interval_hours' => Validate::int(post('behaviour_hours'), 1, 168) ?? Behaviour::DEFAULT_INTERVAL_HOURS]);
     Settings::set('pki', ['strict' => isset($_POST['pki_strict'])]);
+    // the browser challenge (docs/browser-challenge.md §4.7): a field left empty keeps its value, one out of bounds the default
+    $chIn = Settings::challenge();
+    foreach (array_keys(Validate::CHALLENGE) as $k) if (trim((string)post("challenge_$k")) !== '') $chIn[$k] = post("challenge_$k");
+    [$chal, $ce] = Validate::challenge($chIn);
+    $errors += $ce;
+    Settings::set('challenge', $chal);
     Settings::set('firewall_enforcement', isset($_POST['firewall_enforcement']));
     $smtp = Notify::smtp();
     $smtp['host'] = preg_match('/^[A-Za-z0-9.-]{0,253}$/', trim((string)post('smtp_host'))) ? trim((string)post('smtp_host')) : $smtp['host'];
@@ -167,7 +173,8 @@ $ai = AI::settings(); $smtp = Notify::smtp(); $uh = Settings::get('unknown_hosts
 
 <div class="settings-group col-xxl-10" id="configuration">
 <h2 class="h5">Configuration <span class="badge text-bg-warning align-middle">applied with install.sh</span></h2>
-<?= errors_box(isset($errors['global_save']) ? [$errors['global_save']] : (array_diff_key($errors, ['login' => 1, 'smtp_security' => 1, 'backup_pass' => 1, 'ai_base_url' => 1, 'check_base_url' => 1, 'verify_base_url' => 1, 'ai_aggressiveness' => 1]) ? ['Please correct the marked fields.'] : [])) ?>
+<?= errors_box(isset($errors['global_save']) ? [$errors['global_save']] : (array_diff_key($errors, ['login' => 1, 'smtp_security' => 1, 'backup_pass' => 1, 'ai_base_url' => 1, 'check_base_url' => 1, 'verify_base_url' => 1, 'ai_aggressiveness' => 1]
+    + array_fill_keys(array_map(fn($k) => "challenge_$k", array_keys(Validate::CHALLENGE)), 1)) ? ['Please correct the marked fields.'] : [])) ?>
 <form method="post"><?= csrf_field() ?><input type="hidden" name="global_updated_at" value="<?= h(Settings::globalUpdatedAt() ?? '') ?>">
 <div class="row g-3">
   <div class="col-lg-6">
@@ -263,6 +270,17 @@ $ai = AI::settings(); $smtp = Notify::smtp(); $uh = Settings::get('unknown_hosts
       <?= f_text('authorised_days', 'Authorised addresses expire after (days without a new authorisation)', (int)(Settings::get('trust', [])['authorised_days'] ?? 30), [], '', 'number') ?>
       <?= f_text('behaviour_hours', 'Search for risky behaviour every (hours)', Behaviour::intervalHours(), [], 'Default 12. Looks at the last 24 hours each time. Reaction deadlines and reminders are checked every 5 minutes regardless.', 'number') ?>
       <?= f_check('pki_strict', 'Strict certificates: from a CA that PSPM issues with, only certificates PSPM issued count', (bool)(Settings::get('pki', [])['strict'] ?? true)) ?>
+    <?= $end ?>
+    <?php $ch = Settings::challenge(); $hashes = (($ch['count_min'] + $ch['count_max']) / 2) * 16 ** $ch['difficulty']; ?>
+    <?= $card('challenge', 'Browser challenge', 'The proof of work of sites and routes whose access has the condition Browser challenge. One setting for every site.') ?>
+      <div class="row"><div class="col-4"><?= f_text('challenge_difficulty', 'Difficulty', $ch['difficulty'], $errors, '1–6 leading hex zeros; each step costs 16 times more', 'number') ?></div>
+        <div class="col-4"><?= f_text('challenge_count_min', 'Nonces, from', $ch['count_min'], $errors, '1–10', 'number') ?></div>
+        <div class="col-4"><?= f_text('challenge_count_max', 'to', $ch['count_max'], $errors, 'random in between', 'number') ?></div></div>
+      <div class="row"><div class="col-6"><?= f_text('challenge_ttl', 'A challenge is valid for (seconds)', $ch['ttl'], $errors, '60–1800', 'number') ?></div>
+        <div class="col-6"><?= f_text('challenge_pass_hours', 'A pass lasts (hours)', $ch['pass_hours'], $errors, '1–720; then the browser solves again', 'number') ?></div></div>
+      <div class="form-text">Now about <?= h(number_format($hashes)) ?> hashes on average: around <?= h(Validate::challengeSeconds($hashes)) ?> on a laptop,
+        several times longer on a phone. A script costs about the same, and a headless browser solves it like any other: the challenge keeps out clients
+        that do not run JavaScript. Defaults: difficulty 4, 1–5 nonces, 300 s, 24 h.</div>
     <?= $end ?>
     <?= $card('mail', 'E-mail notifications', 'SMTP relay for findings, health problems and account events. Each user sets their address under Account.') ?>
       <div class="row"><div class="col-8"><?= f_text('smtp_host', 'Host', $smtp['host'], [], 'Empty: no e-mail') ?></div><div class="col-4"><?= f_text('smtp_port', 'Port', $smtp['port'], [], '', 'number') ?></div></div>
