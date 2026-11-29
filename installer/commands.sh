@@ -91,6 +91,7 @@ cmd_update() {
         [[ $branch != HEAD ]] || fail "$PSPM_REPO is not on a branch (detached HEAD). Run: git -C $PSPM_REPO checkout main" 1
         upstream=$(git -C "$PSPM_REPO" rev-parse --abbrev-ref '@{u}' 2>/dev/null) || fail "Branch $branch has no upstream." 1
         new=$(git -C "$PSPM_REPO" rev-parse "$upstream")
+        [[ $old == "$new" ]] || git -C "$PSPM_REPO" merge-base --is-ancestor "$old" "$new" || update_not_ff "$old" "$upstream"
     fi
     if [[ $old == "$new" ]]; then ok "Already at $(git -C "$PSPM_REPO" rev-parse --short "$new")."
     else
@@ -108,6 +109,29 @@ cmd_update() {
     exec 3>&-
     flock -u 9 2>/dev/null; exec 9>&-
     exec "$PSPM_REPO/install.sh" "${UPDATE_PASS_ARGS[@]}" --updated-from "${old:0:12}"
+}
+
+# HEAD is not an ancestor of the upstream: the upstream was force-pushed, or this checkout
+# has commits of its own. Say which, and how to go on; never reset by itself (plan §6.7).
+update_not_ff() {
+    local old=$1 upstream=$2 short=${1:0:12} mig
+    if git -C "$PSPM_REPO" merge-base "$old" "$upstream" >/dev/null 2>&1; then
+        info "This checkout ($short) has commits that are not on $upstream:"
+        git -C "$PSPM_REPO" log --oneline "$upstream..$old" | sed 's/^/    /' | tee -a "$LOG_FILE"
+    else
+        info "This checkout ($short) shares no commit with $upstream: its history was rewritten (force-pushed)."
+    fi
+    info "The code change would be:$(git -C "$PSPM_REPO" diff --shortstat "$old" "$upstream")"
+    mig=$(git -C "$PSPM_REPO" diff --name-status "$old" "$upstream" -- db/migrations | grep -v '^A' | sed 's/^/    /' || true)
+    if [[ -n $mig ]]; then
+        info "Migrations that exist here are changed or gone on $upstream; an applied migration never runs again:"
+        printf '%s\n' "$mig" | tee -a "$LOG_FILE"
+    fi
+    info "If this checkout has nothing of its own to keep, deploy $upstream with:"
+    info "  git -C $PSPM_REPO branch -f kept-$short $short    # keeps the old commit"
+    info "  git -C $PSPM_REPO reset --hard $upstream"
+    info "  $PSPM_REPO/install.sh --updated-from $short"
+    fail "Not a fast-forward; nothing changed." 1
 }
 
 cmd_firewall() {

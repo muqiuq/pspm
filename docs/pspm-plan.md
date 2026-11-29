@@ -450,7 +450,11 @@ sudo /opt/pspm/install.sh update
 1. Refuse if `/opt/pspm` has local changes or is not on its tracking branch.
 2. `git fetch`; show the new commits (`git log --oneline HEAD..@{u}`) and any new
    migrations; ask.
-3. `git merge --ff-only`: never a merge commit, never a forced reset.
+3. `git merge --ff-only`: never a merge commit, never a forced reset. If `HEAD` is not
+   an ancestor of the upstream (its history was rewritten, or the checkout has commits
+   of its own), `update` stops before asking. It names the cause, shows the size of the
+   code change and any already applied migration that changed, and prints the commands
+   that keep the old commit in a branch, reset, and do the full run.
 4. Run itself again from the new code (`exec`), which then does the full run of §6.2:
    backup, migrations, app release, apply.
 5. Record the old and the new commit in the apply record.
