@@ -1,0 +1,4 @@
+Changes:
+  ~ site app.example.test: sign-in, routes
+OPENS: site app.example.test: route /callback without the required sign-in
+OPENS: site app.example.test: route /either/ accepts Microsoft sign-in as an alternative

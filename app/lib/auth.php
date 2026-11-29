@@ -136,6 +136,12 @@ final class Auth
         return max(0, $delay - $since);
     }
 
+    /** A failed attempt that is not a password or code, e.g. an unknown MCP token: counts towards the ban like one. */
+    public static function countFailure(string $ip, string $label): void
+    {
+        self::recordFailure($ip, $label, null);
+    }
+
     private static function recordFailure(string $ip, string $username, ?array $u): void
     {
         DB::q('INSERT INTO login_failures (ip, username) VALUES (?, ?)', [$ip, substr($username, 0, 64)]);
@@ -168,8 +174,14 @@ final class Auth
         self::$session = self::$user = null;
     }
 
-    public static function endUserSessions(int $userId): int
+    /**
+     * End all of a user's sessions, and revoke their MCP tokens with them (password or OTP reset,
+     * disabled; docs/mcp-connector.md §4.1). Signing out alone never ends a token.
+     */
+    public static function endUserSessions(int $userId, string $reason = 'sessions ended'): int
     {
+        // the recovery scripts also run on a database older than the tokens (0008): there are none to revoke then
+        if (DB::schemaVersion() >= 8) McpTokens::revokeUser($userId, $reason);
         return DB::q('DELETE FROM sessions WHERE user_id = ?', [$userId])->rowCount();
     }
 

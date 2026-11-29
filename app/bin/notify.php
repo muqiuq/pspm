@@ -1,5 +1,5 @@
 <?php
-// Health checks and the mail outbox (pspm-notify.timer, every minute, as pspm).
+// Health checks, expired MCP write tokens and the mail outbox (pspm-notify.timer, every minute, as pspm).
 //   notify.php            run
 //   notify.php test <to>  send a test mail now
 declare(strict_types=1);
@@ -12,6 +12,8 @@ try {
         exit($ok ? 0 : 1);
     }
     Notify::health();
+    try { McpTokens::expireAndPurge(); }   // mcp.token_expired for write tokens that ran out; old rows go
+    catch (Throwable $e) { fwrite(STDERR, 'notify: MCP tokens: ' . $e->getMessage() . "\n"); }
     [$sent, $failed] = Notify::send();
     echo "sent $sent, failed $failed\n";
 } catch (Throwable $e) {

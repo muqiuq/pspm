@@ -1,0 +1,5 @@
+Changes:
+  ~ site app.example.test: sign-in
+  ~ site intranet.example.test: sign-in
+OPENS: site app.example.test: more users may sign in (groups: no limit)
+OPENS: site intranet.example.test: more users may sign in (domains: no limit)

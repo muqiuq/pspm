@@ -1,0 +1,4 @@
+Changes:
+  ~ site app.example.test: sign-in
+  ~ site intranet.example.test: sign-in
+OPENS: site app.example.test: Microsoft sign-in added as an alternative (Example staff: groups aaaa1111-2222-3333-4444-555566667777; e-mails ops@example.test)

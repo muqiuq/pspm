@@ -1,0 +1,10 @@
+Changes:
+  ~ site app.example.test: sign-in
+  ~ site intranet.example.test: sign-in
+  ~ site team.example.test: sign-in
+  + sign-in provider Partners (partners.example.test)
+OPENS: new sign-in provider Partners: tenant 22222222-3333-4444-5555-666666666666, client 77777777-8888-9999-0000-111111111111
+OPENS: site app.example.test: more users may sign in (groups: aaaa1111-2222-3333-4444-555566667777 bbbb1111-2222-3333-4444-555566667777)
+OPENS: site app.example.test: more users may sign in (emails: no limit)
+OPENS: site intranet.example.test: more users may sign in (domains: example.test partner.test)
+OPENS: site team.example.test: signs in with another provider (Partners: any account of the tenant)

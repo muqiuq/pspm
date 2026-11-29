@@ -1,0 +1,6 @@
+Changes:
+  ~ site app.example.test: sign-in, routes
+  ~ site shop.example.test: proxy, headers
+  ~ backend app: servers
+  ~ backend secure: tls_verify, tls_name, custom_ca
+  ~ backend legacy: protocol

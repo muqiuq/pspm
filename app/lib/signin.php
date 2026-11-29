@@ -19,8 +19,10 @@ final class Signin
     public static function providers(): array
     {
         $out = [];
-        foreach (DB::all('SELECT * FROM oauth_providers ORDER BY name') as $r) {
-            $out[$r['id']] = ['id' => $r['id'], 'name' => $r['name'], 'has_secret' => (bool)$r['client_secret_enc'], 'updated_at' => $r['updated_at']] + json_dec($r['config']);
+        // named columns: the secrets themselves are never selected here (MCP plan §8), only whether one is set
+        foreach (DB::all('SELECT id, name, config, updated_at, client_secret_enc IS NOT NULL AND client_secret_enc <> \'\' AS has_secret
+                          FROM oauth_providers ORDER BY name') as $r) {
+            $out[$r['id']] = ['id' => $r['id'], 'name' => $r['name'], 'has_secret' => (bool)$r['has_secret'], 'updated_at' => $r['updated_at']] + json_dec($r['config']);
         }
         return $out;
     }
@@ -83,37 +85,169 @@ final class Signin
         return $host === $domain || str_ends_with($host, '.' . $domain);
     }
 
-    public static function save(?string $id, array $p, ?string $clientSecret): array
+    /** A provider by its id or its name. */
+    public static function resolve(string $ref): ?array
+    {
+        $ref = trim($ref);
+        $id = Validate::uuid(strtolower($ref))
+            ?? DB::val('SELECT id FROM oauth_providers WHERE name = ? OR lower(name) = lower(?) ORDER BY name = ? DESC LIMIT 1', [$ref, $ref, $ref]);
+        return $id ? self::provider($id) : null;
+    }
+
+    /** What another provider or a site already takes: the name, the sign-in host. Field → sentence. */
+    public static function conflicts(?string $id, array $p): array
     {
         if (DB::val('SELECT 1 FROM oauth_providers WHERE name = ?' . ($id ? ' AND id <> ?' : ''), $id ? [$p['name'], $id] : [$p['name']])) {
-            return [null, 'A provider with this name exists.'];
+            return ['name' => 'A provider with this name exists.'];
         }
         // the admin host name may also be the sign-in host (one server serves both); a site's may not
-        if (Model::hostConflicts([$p['signin_host']], null)) return [null, 'The sign-in host name is used by a site.'];
+        if (Model::hostConflicts([$p['signin_host']], null)) return ['signin_host' => 'The sign-in host name is used by a site.'];
         foreach (self::providers() as $o) {
-            if ($o['id'] !== $id && $o['signin_host'] === $p['signin_host']) return [null, "Provider {$o['name']} already uses this sign-in host."];
+            if ($o['id'] !== $id && $o['signin_host'] === $p['signin_host']) return ['signin_host' => "Provider {$o['name']} already uses this sign-in host."];
         }
-        return DB::tx(function () use ($id, $p, $clientSecret) {
+        return [];
+    }
+
+    /** The first free port for a new provider's container. */
+    public static function nextPort(): int
+    {
+        $used = array_map(fn($r) => (int)(json_dec($r['config'])['port'] ?? 0), DB::all('SELECT config FROM oauth_providers'));
+        $port = self::FIRST_PORT;
+        while (in_array($port, $used, true)) $port++;
+        return $port;
+    }
+
+    /**
+     * Save a validated provider. A new one gets its port and a cookie secret; a changed one
+     * keeps its port, and its client secret unless a new one is given. $expected: the
+     * updated_at the editor loaded. $audit goes into the audit entry. Returns [id, error].
+     */
+    public static function save(?string $id, array $p, ?string $clientSecret, ?string $expected = null, array $audit = []): array
+    {
+        if ($e = self::conflicts($id, $p)) return [null, reset($e)];
+        return DB::tx(function () use ($id, $p, $clientSecret, $expected, $audit) {
             if ($id) {
-                $cur = DB::one('SELECT config FROM oauth_providers WHERE id = ? FOR UPDATE', [$id]);
+                $cur = DB::one('SELECT config, updated_at FROM oauth_providers WHERE id = ? FOR UPDATE', [$id]);
                 if (!$cur) return [null, 'The provider no longer exists.'];
+                if ($expected && $cur['updated_at'] !== $expected) return [null, 'Someone else changed this provider meanwhile. Reload and edit again.'];
                 $p['port'] = (int)(json_dec($cur['config'])['port'] ?? 0);
                 $name = $p['name']; unset($p['name']);
                 DB::q('UPDATE oauth_providers SET name = ?, config = ?::jsonb, updated_at = now(), updated_by = ? WHERE id = ?', [$name, json_enc($p), Audit::actor(), $id]);
                 if ($clientSecret !== null && $clientSecret !== '') DB::q('UPDATE oauth_providers SET client_secret_enc = ? WHERE id = ?', [Crypto::seal($clientSecret), $id]);
-                Audit::log('signin.update', "provider:$name", ['secret_changed' => $clientSecret !== null && $clientSecret !== '']);
+                Audit::log('signin.update', "provider:$name", array_replace($audit, ['secret_changed' => $clientSecret !== null && $clientSecret !== '']));
             } else {
                 $id = Crypto::uuid();
-                $used = array_map(fn($r) => (int)(json_dec($r['config'])['port'] ?? 0), DB::all('SELECT config FROM oauth_providers'));
-                $port = self::FIRST_PORT;
-                while (in_array($port, $used, true)) $port++;
-                $p['port'] = $port;
+                $p['port'] = self::nextPort();
                 $name = $p['name']; unset($p['name']);
                 DB::q('INSERT INTO oauth_providers (id, name, config, client_secret_enc, cookie_secret_enc, updated_by) VALUES (?, ?, ?::jsonb, ?, ?, ?)',
                     [$id, $name, json_enc($p), $clientSecret ? Crypto::seal($clientSecret) : null, Crypto::seal(bin2hex(random_bytes(16))), Audit::actor()]);
-                Audit::log('signin.create', "provider:$name");
+                Audit::log('signin.create', "provider:$name", $audit);
             }
             return [$id, null];
+        });
+    }
+
+    /** Delete a provider no site uses; the audit entry keeps its configuration (no secret). Returns null, or why not. */
+    public static function delete(string $id, ?string $expected = null, array $audit = []): ?string
+    {
+        if ($u = self::users($id)) return 'Still used by: ' . implode(', ', $u);
+        return DB::tx(function () use ($id, $expected, $audit) {
+            $r = DB::one('SELECT name, config, updated_at FROM oauth_providers WHERE id = ? FOR UPDATE', [$id]);
+            if (!$r) return 'The provider no longer exists.';
+            if ($expected !== null && $r['updated_at'] !== $expected) return 'Someone else changed this provider meanwhile. Reload and try again.';
+            DB::q('DELETE FROM oauth_providers WHERE id = ?', [$id]);
+            Audit::log('signin.delete', "provider:{$r['name']}", array_replace($audit, ['config' => ['id' => $id, 'name' => $r['name']] + json_dec($r['config'])]));
+            return null;
+        });
+    }
+
+    /** Providers without a client secret (created through MCP): Ready to apply waits for it. */
+    public static function secretsMissing(): array
+    {
+        $out = [];
+        foreach (self::providers() as $p) if (!$p['has_secret']) $out[] = "Provider {$p['name']} has no client secret yet: enter it on Sign-in.";
+        return $out;
+    }
+
+    // ---------------------------------------------------------------- writes (MCP write tools, see Model::outcome())
+
+    public const NO_SECRET_INPUT = 'Enter the client secret on Sign-in in PSPM. It never goes through MCP.';
+    public const ADMIN_HOST_MCP = 'The admin host name cannot become a sign-in host through MCP: set that up on Sign-in in PSPM.';
+
+    /**
+     * Create a provider without a client secret (none is accepted): Ready to apply waits until
+     * one is entered on Sign-in. The port is assigned, the cookie secret generated.
+     */
+    public static function createProvider(array $p, bool $dryRun = false, array $audit = []): array
+    {
+        $res = fn(array $set) => Model::outcome('signin_provider', $set);
+        if (array_intersect_key($p, ['client_secret' => 1, 'cookie_secret' => 1])) return $res(['error' => self::NO_SECRET_INPUT]);
+        if ($x = Model::patchProblem($p, 'signin_provider')) return $res(['error' => $x]);
+        return Model::locked('signin_provider', $dryRun, function () use ($p, $dryRun, $audit, $res) {
+            [$after, $errors] = self::validate($p);
+            if ($id = DB::val('SELECT id FROM oauth_providers WHERE name = ?', [$after['name']])) return $res(['error' => "Provider {$after['name']} exists already.", 'id' => $id]);
+            $admin = Settings::global()['admin_host'];
+            if ($admin !== '' && $after['signin_host'] === $admin) $errors['signin_host'] = self::ADMIN_HOST_MCP;
+            if ($after['signin_host'] !== '') $errors += self::conflicts(null, $after);
+            $after['port'] = self::nextPort();
+            $set = ['after' => $after, 'notes' => ['The provider has no client secret yet: enter it on Sign-in in PSPM. Ready to apply waits until then.']];
+            if ($errors) return $res(['errors' => $errors] + $set);
+            if (!$dryRun) {
+                [$id, $err] = self::save(null, $after, null, null, $audit);
+                if ($err) return $res(['error' => $err] + $set);
+                $r = DB::one('SELECT name, config, updated_at FROM oauth_providers WHERE id = ?', [$id]);
+                $set = ['id' => $id, 'after' => ['name' => $r['name']] + json_dec($r['config']), 'updated_at' => $r['updated_at']] + $set;
+            }
+            return $res(['ok' => true] + $set);
+        });
+    }
+
+    /** Change a provider: $patch is a merge patch on its fields. The port and both secrets stay. */
+    public static function updateProvider(string $ref, string $expected, array $patch, bool $dryRun = false, array $audit = []): array
+    {
+        if (array_intersect_key($patch, ['client_secret' => 1, 'cookie_secret' => 1])) return Model::outcome('signin_provider', ['error' => self::NO_SECRET_INPUT]);
+        if ($x = Model::patchProblem($patch, 'signin_provider')) return Model::outcome('signin_provider', ['error' => $x]);
+        $cur = self::resolve($ref);
+        if (!$cur) return Model::outcome('signin_provider', ['error' => "There is no provider $ref."]);
+        $id = $cur['id'];
+        $res = fn(array $set) => Model::outcome('signin_provider', ['id' => $id] + $set);
+        return Model::locked('signin_provider', $dryRun, function (string $lock) use ($id, $ref, $expected, $patch, $dryRun, $audit, $res) {
+            $r = DB::one("SELECT name, config, updated_at FROM oauth_providers WHERE id = ?$lock", [$id]);
+            if (!$r) return $res(['error' => "There is no provider $ref."]);
+            if ($r['updated_at'] !== $expected) return $res(['error' => Model::STALE['signin_provider']]);
+            $before = ['name' => $r['name']] + json_dec($r['config']);
+            [$after, $errors] = self::validate(json_merge_patch($before, $patch));
+            $after['port'] = $before['port'];
+            $admin = Settings::global()['admin_host'];
+            if ($admin !== '' && $after['signin_host'] === $admin && $before['signin_host'] !== $admin) $errors['signin_host'] = self::ADMIN_HOST_MCP;
+            if ($after['signin_host'] !== '') $errors += self::conflicts($id, $after);
+            $set = ['before' => $before, 'after' => $after, 'updated_at' => $r['updated_at']];
+            if ($errors) return $res(['errors' => $errors] + $set);
+            $fields = Model::changedFields($before, $after);
+            if (!$fields) return $res(['ok' => true, 'notes' => ['Nothing changed.']] + $set);
+            if (!$dryRun) {
+                [, $err] = self::save($id, $after, null, $expected, array_replace($audit, ['fields' => $fields]));
+                if ($err) return $res(['error' => $err] + $set);
+                $set['updated_at'] = DB::val('SELECT updated_at FROM oauth_providers WHERE id = ?', [$id]);
+            }
+            return $res(['ok' => true] + $set);
+        });
+    }
+
+    /** Delete a provider; refused while a site (or its routes) signs in with it. */
+    public static function removeProvider(string $ref, string $expected, bool $dryRun = false, array $audit = []): array
+    {
+        $cur = self::resolve($ref);
+        if (!$cur) return Model::outcome('signin_provider', ['error' => "Provider $ref is already gone."]);
+        $id = $cur['id'];
+        $res = fn(array $set) => Model::outcome('signin_provider', ['id' => $id] + $set);
+        return Model::locked('signin_provider', $dryRun, function (string $lock) use ($id, $ref, $expected, $dryRun, $audit, $res) {
+            $r = DB::one("SELECT name, config, updated_at FROM oauth_providers WHERE id = ?$lock", [$id]);
+            if (!$r) return $res(['error' => "Provider $ref is already gone."]);
+            if ($r['updated_at'] !== $expected) return $res(['error' => Model::STALE['signin_provider']]);
+            if ($u = self::users($id)) return $res(['error' => 'Still used by: ' . implode(', ', $u)]);
+            if (!$dryRun && ($err = self::delete($id, null, $audit))) return $res(['error' => $err]);
+            return $res(['ok' => true, 'before' => ['name' => $r['name']] + json_dec($r['config'])]);
         });
     }
 

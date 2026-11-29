@@ -7,6 +7,15 @@ $g = Settings::global();
 $login = Settings::get('login');
 $errors = [];
 $rt = [];
+// the MCP connector (docs/mcp-connector.md §4): off by default; takes effect at once, like the runtime settings
+if (is_post() && post('action') === 'mcp') {
+    $mcpOn = isset($_POST['mcp_enabled']);
+    Settings::set('mcp', ['enabled' => $mcpOn]);
+    Audit::log('settings.mcp', 'settings:mcp', ['enabled' => $mcpOn]);
+    flash($mcpOn ? 'The MCP connector is switched on. Every user can create a token on MCP connector → Tokens.'
+        : 'The MCP connector is switched off. Every call to /mcp is refused until it is switched on again.');
+    redirect('/settings#mcp');
+}
 if (is_post() && in_array(post('action'), ['runtime', 'test_mail'], true)) {
     if (post('action') === 'test_mail') {
         $to = Validate::email((string)post('test_to'));
@@ -113,8 +122,9 @@ if (is_post() && !in_array(post('action'), ['runtime', 'test_mail'], true)) {
     ];
     [$norm, $errors] = Validate::global($in);
     if ($norm['admin_host'] !== '' && Model::hostConflicts([$norm['admin_host']], null)) $errors['admin_host'] = 'This host name belongs to a site.';
+    // the updated_at the form was rendered with: a change saved meanwhile (another admin, MCP) is not overwritten
+    if (!$errors && ($err = Settings::saveGlobal($norm, isset($_POST['global_updated_at']) ? (string)post('global_updated_at') : null))) $errors['global_save'] = $err;
     if (!$errors) {
-        Settings::saveGlobal($norm);
         Audit::log('settings.update', 'settings:global', ['admin_host' => $norm['admin_host']]);
         flash('Configuration saved. It takes effect with the next apply: mark it ready on Changes, then run install.sh.');
         redirect('/settings');
@@ -152,13 +162,13 @@ $ai = AI::settings(); $smtp = Notify::smtp(); $uh = Settings::get('unknown_hosts
 <nav class="section-nav small mb-4">
   <strong>Configuration:</strong> <a href="#admin-ui">Admin UI</a> · <a href="#certificates">Certificates</a> · <a href="#site-defaults">Site defaults</a> · <a href="#rate-limits">Rate limits</a>
   <span class="mx-2">|</span>
-  <strong>Runtime:</strong> <a href="#signin-protection">Sign-in protection</a> · <a href="#models">Models</a> · <a href="#ai">AI decisions</a> · <a href="#blocking">Blocking and trust</a> · <a href="#mail">E-mail</a> · <a href="#backups">Backups</a>
+  <strong>Runtime:</strong> <a href="#signin-protection">Sign-in protection</a> · <a href="#models">Models</a> · <a href="#ai">AI decisions</a> · <a href="#blocking">Blocking and trust</a> · <a href="#mail">E-mail</a> · <a href="#backups">Backups</a> · <a href="#mcp">MCP connector</a>
 </nav>
 
 <div class="settings-group col-xxl-10" id="configuration">
 <h2 class="h5">Configuration <span class="badge text-bg-warning align-middle">applied with install.sh</span></h2>
-<?= errors_box(array_diff_key($errors, ['login' => 1, 'smtp_security' => 1, 'backup_pass' => 1, 'ai_base_url' => 1, 'check_base_url' => 1, 'verify_base_url' => 1, 'ai_aggressiveness' => 1]) ? ['Please correct the marked fields.'] : []) ?>
-<form method="post"><?= csrf_field() ?>
+<?= errors_box(isset($errors['global_save']) ? [$errors['global_save']] : (array_diff_key($errors, ['login' => 1, 'smtp_security' => 1, 'backup_pass' => 1, 'ai_base_url' => 1, 'check_base_url' => 1, 'verify_base_url' => 1, 'ai_aggressiveness' => 1]) ? ['Please correct the marked fields.'] : [])) ?>
+<form method="post"><?= csrf_field() ?><input type="hidden" name="global_updated_at" value="<?= h(Settings::globalUpdatedAt() ?? '') ?>">
 <div class="row g-3">
   <div class="col-lg-6">
     <?= $card('admin-ui', 'Admin UI', 'Where the UI answers and who may open it; password and code are always needed.') ?>
@@ -271,6 +281,13 @@ $ai = AI::settings(); $smtp = Notify::smtp(); $uh = Settings::get('unknown_hosts
   </div>
 </div>
 <button class="btn btn-primary">Save runtime settings</button>
+</form>
+<form method="post" class="mt-4 col-lg-6" action="/settings"><?= csrf_field() ?><input type="hidden" name="action" value="mcp">
+  <?= $card('mcp', 'MCP connector', 'When on, MCP clients such as Claude Code and VS Code chat reach PSPM at /mcp with a token from MCP connector → Tokens; when off, every call is refused.') ?>
+    <?= f_check('mcp_enabled', 'Switched on', Mcp::enabled(), 'Off by default. Switching off keeps the tokens, but none of them works until it is switched on again.') ?>
+    <button class="btn btn-primary btn-sm">Save</button>
+    <span class="small text-muted ms-2">Tokens, the reference of every tool and the client setup: <a href="/connector">MCP connector</a>.</span>
+  <?= $end ?>
 </form>
 </div>
 <?php page_end();

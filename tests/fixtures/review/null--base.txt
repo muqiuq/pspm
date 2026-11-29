@@ -1,0 +1,25 @@
+Changes:
+  + site app.example.test (lan, cleared, cert, or Microsoft sign-in (Example staff: groups aaaa1111-2222-3333-4444-555566667777; e-mails ops@example.test))
+  + site shop.example.test (public)
+  + site printer.example.test (lan, cleared)
+  + site off.example.test (disabled)
+  + site intranet.example.test (cert, and only after Microsoft sign-in (Example staff: e-mail domains example.test))
+  + site team.example.test (lan, or Microsoft sign-in (Example staff: any account from example.test))
+  + backend app (203.0.113.5:8080, 203.0.113.6:8080)
+  + backend secure ([2001:db8::20]:443)
+  + backend legacy (203.0.113.30:80)
+  + trusted CA Staff CA
+  + sign-in provider Example staff (auth.example.test)
+  ~ setting admin_host
+  ~ setting lan_ranges
+OPENS: new site app.example.test, reachable by: lan, cleared, cert, or Microsoft sign-in (Example staff: groups aaaa1111-2222-3333-4444-555566667777; e-mails ops@example.test)
+OPENS: site app.example.test: route /public/ /assets/ is public
+OPENS: new site shop.example.test, reachable by: public
+OPENS: site shop.example.test: route /members/ accepts Microsoft sign-in as an alternative
+OPENS: new site printer.example.test, reachable by: lan, cleared
+OPENS: new site intranet.example.test, reachable by: cert, and only after Microsoft sign-in (Example staff: e-mail domains example.test)
+OPENS: site intranet.example.test: route /signin-oidc /signout-callback-oidc without the required sign-in
+OPENS: new site team.example.test, reachable by: lan, or Microsoft sign-in (Example staff: any account from example.test)
+OPENS: nginx trusts a new CA for client certificates: Staff CA (SHA-256 ab12ab12ab12ab12…)
+OPENS: new sign-in provider Example staff: tenant 11111111-2222-3333-4444-555555555555, client 66666666-7777-8888-9999-000000000000
+OPENS: admin host name: proxy.example.test

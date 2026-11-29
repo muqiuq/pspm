@@ -13,8 +13,9 @@ if (is_post()) {
         if (!$errors) {
             DB::q('UPDATE users SET password_hash = ?, updated_at = now() WHERE id = ?', [password_hash($pw, PASSWORD_ARGON2ID), $u['id']]);
             DB::q('DELETE FROM sessions WHERE user_id = ? AND id_hash <> ?', [$u['id'], Auth::session()['id_hash']]);
+            $mcp = McpTokens::revokeUser((int)$u['id'], 'password changed');
             Audit::log('user.password', 'user:' . $u['username']);
-            flash('Password changed. Your other sessions were ended.');
+            flash('Password changed. Your other sessions were ended' . ($mcp ? " and your $mcp MCP " . ($mcp === 1 ? 'token was' : 'tokens were') . ' revoked.' : '.'));
             redirect('/account');
         }
     } elseif (post('action') === 'notify') {

@@ -1,0 +1,3 @@
+Changes:
+  ~ setting admin_host
+OPENS: admin host name: auth.example.test (also the sign-in host of Example staff: /oauth2/ there stays public, the UI keeps the admin access)

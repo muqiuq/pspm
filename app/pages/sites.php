@@ -5,8 +5,8 @@ $u = Auth::require('viewer');
 if (is_post()) {
     Auth::require('admin');
     if (post('action') === 'delete' && ($id = Validate::uuid(post('id')))) {
-        Model::deleteSite($id);
-        flash('Site deleted. It stays live until the next apply.');
+        $err = Model::deleteSite($id, post('updated_at') ?: null);
+        flash($err ?? 'Site deleted. It stays live until the next apply.', $err ? 'danger' : 'success');
     }
     redirect('/sites');
 }
@@ -45,7 +45,7 @@ page_start('Sites', '/sites');
       <td><?= h(implode(', ', $s['access']['conditions'])) ?></td>
       <td><?= $s['tls']['mode'] === 'none' ? 'none' : ($st && $st['pending'] ? badge('amber', 'pending', 'Waiting for its certificate: the next install.sh run requests it') : ($st ? badge('green', 'ok') : '—')) ?></td>
       <td><?= !$s['enabled'] ? badge('grey', 'disabled') : '' ?> <?= $changed ? badge('amber', 'not applied', 'Changed since the last apply') : '' ?></td>
-      <td class="text-end"><?php if (Auth::can('admin')): ?><?= post_button('/sites', 'Delete', ['action' => 'delete', 'id' => $id], 'btn-outline-danger btn-sm', 'Delete site ' . $s['hosts'][0] . '?') ?><?php endif; ?></td>
+      <td class="text-end"><?php if (Auth::can('admin')): ?><?= post_button('/sites', 'Delete', ['action' => 'delete', 'id' => $id, 'updated_at' => $s['updated_at']], 'btn-outline-danger btn-sm', 'Delete site ' . $s['hosts'][0] . '?') ?><?php endif; ?></td>
     </tr>
   <?php endforeach; ?>
   </tbody>

@@ -400,12 +400,87 @@ ok(!str_contains($oc, 'X-Forwarded-Prefix') && !str_contains($oc, 'location = /s
 $rv = $review($doc, $sd);
 ok(str_contains($rv, '~ site app.example.ch: routes') && !str_contains($rv, 'OPENS'), 'review: a route without the prefix changes the routes and opens nothing');
 
+// Review::compare() (lib/review.php) under bin/review.php: tests/fixtures/review holds document
+// pairs (old--new.txt, "null" = /dev/null) with the output of bin/review.php recorded before the
+// move. The output stays byte-identical, and every OPENS line it prints is in exactly one item.
+$fx = __DIR__ . '/../fixtures/review';
+$rdoc = fn(string $n) => Review::document($n === 'null' ? null : json_dec((string)file_get_contents("$fx/$n.json")));
+$golden = glob("$fx/*--*.txt");
+ok(count($golden) >= 20, 'review golden files: ' . count($golden) . ' document pairs');
+$ri = [];
+foreach ($golden as $want) {
+    [$a, $b] = explode('--', basename($want, '.txt'));
+    $rf = fn($n) => $n === 'null' ? '/dev/null' : "$fx/$n.json";
+    $p = proc_open([PHP_BINARY, __DIR__ . '/../../app/bin/review.php', $rf($a), $rf($b)], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    $out = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]); proc_close($p);
+    eq($out, (string)file_get_contents($want), "review $a → $b: the output of bin/review.php is byte-identical");
+    $ri["$a--$b"] = $items = Review::compare($rdoc($a), $rdoc($b));
+    preg_match_all('/^OPENS: (.*)$/m', $out, $m);
+    $printed = $m[1]; $inItems = array_merge(...array_column($items, 'opens'));
+    sort($printed); sort($inItems);
+    eq($inItems, $printed, "review $a → $b: every OPENS line printed is in exactly one item");
+    preg_match_all('/^  (.*)$/m', $out, $m);
+    eq(array_map([Review::class, 'line'], $items), $m[1], "review $a → $b: one item per line printed, in its words");
+    ok(!array_filter($items, fn($x) => array_keys($x) !== ['op', 'kind', 'id', 'name', 'what', 'opens', 'attention']
+        || !in_array($x['op'], ['add', 'change', 'remove'], true) || !in_array($x['kind'], ['site', 'backend', 'setting', 'trusted_ca', 'signin_provider'], true)),
+        "review $a → $b: items have the shape op, kind, id, name, what, opens, attention");
+}
+$byName = fn(string $pair, string $kind, string $name) => array_values(array_filter($ri[$pair] ?? [], fn($x) => $x['kind'] === $kind && $x['name'] === $name))[0] ?? null;
+$att = fn(string $pair, string $kind, string $name) => $byName($pair, $kind, $name)['attention'] ?? null;
+eq($ri['base--base'] ?? null, [], 'review: equal documents, no items');
+eq($byName('base--wide', 'setting', 'admin_access')['opens'] ?? null, ['admin UI reachable by: lan, cert, public'], 'review: the admin access OPENS line is in the setting item');
+eq($byName('base--wide', 'setting', 'lan_ranges')['opens'] ?? null, ['LAN ranges now include: 203.0.113.0/24'], 'review: the LAN ranges OPENS line is in the setting item');
+eq($byName('base--wide', 'site', 'app.example.test')['what'] ?? null, ['host names', 'tls', 'routes', 'listeners', 'description'], 'review: what changed, in install.sh\'s words');
+eq($byName('base--wide', 'site', 'app.example.test')['id'] ?? null, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'review: items carry the object id');
+$base = $rdoc('base');
+eq(Review::reach($base['sites'][0], $base), 'lan, cleared, cert, or Microsoft sign-in (Example staff: groups aaaa1111-2222-3333-4444-555566667777; e-mails ops@example.test)',
+    'Review::reach: the access in words, sign-in included');
+eq(Review::reach($base['sites'][4], ['providers' => []]), 'cert, and only after Microsoft sign-in (e-mail domains example.test)', 'Review::reach: a provider not in the document');
+// a key the new document lacks: install.sh prints no "~ setting" line, but the OPENS line still has its item
+$nah = $base; unset($nah['global']['admin_host']);
+$t = Review::text($base, $nah);
+$si = array_values(array_filter(Review::compare($base, $nah), fn($x) => $x['kind'] === 'setting' && $x['name'] === 'admin_host'));
+ok(!str_contains($t, '~ setting admin_host') && str_contains($t, 'OPENS: admin host name: (none') && count($si) === 1 && count($si[0]['opens']) === 1,
+    'review: an OPENS line without a printed line still lands in one item');
+// attention lines: traffic or data goes elsewhere, or something goes away (docs/mcp-connector.md §7.3)
+$wa = $att('base--wide', 'backend', 'app') ?? [];
+ok(count($wa) === 1 && str_starts_with($wa[0], 'Traffic of app.example.test, shop.example.test, ') && str_ends_with($wa[0], ' goes to 203.0.113.9:443 instead of 203.0.113.5:8080, 203.0.113.6:8080'),
+    'attention: a backend\'s new servers, naming the sites that use it' . ($wa ? '' : ': none'));
+eq($att('base--wide', 'backend', 'secure'), ['Backend secure no longer verifies the certificates of its servers'], 'attention: TLS verification turned off');
+eq($att('base--wide', 'site', 'shop.example.test'), ['Traffic of shop.example.test goes to backend app (203.0.113.9:443) instead of backend secure ([2001:db8::20]:443)',
+    'Traffic of shop.example.test, new route /beta/, goes to backend legacy (203.0.113.30:80)'], 'attention: a site and a new route get another backend');
+eq($att('base--wide', 'site', 'printer.example.test'), ['Site printer.example.test redirects refused requests to https://elsewhere.test/, which is not a site of this proxy'],
+    'attention: the denied page redirects to a foreign host');
+eq($att('base--wide', 'backend', 'legacy'), [], 'attention: none where nothing goes elsewhere');
+eq($att('base--headers', 'site', 'app.example.test'), ['Traffic of app.example.test, route /device/, goes to backend legacy (203.0.113.30:80) instead of backend secure ([2001:db8::20]:443)',
+    'Site app.example.test passes the sign-in access token to the backend', 'Site app.example.test passes more sign-in headers to the backend: X-Forwarded-Groups'],
+    'attention: a route\'s backend, the access token, more sign-in headers (a redirect to one of the sites is fine)');
+eq($att('base--headers', 'site', 'shop.example.test'), ['Site shop.example.test sends the header X-Env: staging to the backend', 'Site shop.example.test sends the header X-Tenant: a to the backend',
+    'Site shop.example.test sends Host: other.internal.test to the backend'], 'attention: fixed request headers and a fixed Host');
+eq($att('base--headers', 'backend', 'secure'), ['Backend secure verifies its servers against a custom CA instead of the system CAs', 'Backend secure expects the TLS name other.internal.test instead of secure.internal.test'],
+    'attention: another CA and TLS name for a backend');
+eq($att('base--headers', 'backend', 'app'), [], 'attention: other weights, the same addresses: nothing goes elsewhere');
+eq($att('headers--base', 'backend', 'legacy'), ['Backend legacy talks to its servers in plain http instead of https'], 'attention: https to plain http');
+eq($att('base--narrow', 'site', 'app.example.test'), ['Site app.example.test is disabled and no longer answers', 'Site app.example.test no longer answers www.app.example.test',
+    'Site app.example.test: route /old/ is removed'], 'attention: a site disabled, a host name and a route removed');
+eq([$att('base--narrow', 'site', 'off.example.test'), $att('base--narrow', 'backend', 'legacy'), $att('base--narrow', 'trusted_ca', 'Staff CA')],
+    [['Site off.example.test is deleted and no longer answers'], ['Backend legacy is deleted'], ['nginx no longer trusts CA Staff CA: its client certificates no longer count as cert']],
+    'attention: every removal');
+eq($att('null--base', 'site', 'app.example.test'), ['Site app.example.test: route /old/ redirects to https://www.example.test/new/, which is not a site of this proxy'],
+    'attention: a new site with a redirect to a foreign host');
+eq($att('base--signin-none', 'site', 'app.example.test'), [], 'attention: sign-in changes are OPENS lines, not attention');
+
 // Firewall problem summary (dashboard, health mail)
 eq(Status::firewallProblem(['sets' => ['pspm-block4' => 3], 'errors' => [], 'rules' => ['chain4' => 'ok']]), null, 'no firewall problem');
 ok(str_starts_with((string)Status::firewallProblem(['sets' => ['pspm-allowweb4' => -1, 'pspm-block4' => 1], 'errors' => ['ipset restore pspm-allowweb4: x'], 'rules' => ['chain4' => 'ok']]),
     'The firewall works, but set pspm-allowweb4 could not be loaded'), 'failed set named');
 ok(str_starts_with((string)Status::firewallProblem(['sets' => [], 'errors' => ['iptables-restore: y'], 'rules' => ['chain4' => 'error']]),
     'The firewall chain could not be set up (chain4)'), 'broken chain named');
+
+require __DIR__ . '/mcp.php';   // the MCP connector
+require __DIR__ . '/model.php';   // merge patch, shapes, unknown keys (the MCP write tools)
+require __DIR__ . '/mcp_read.php';   // the MCP read tools: registry, examples, helpers, roles, SECRET_COLUMNS
+require __DIR__ . '/mcp_write.php';   // the MCP write tools: the fields documented once, the registry, the confirmation summary
 
 echo "$n checks, $fails failed\n";
 exit($fails ? 1 : 0);

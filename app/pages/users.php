@@ -27,18 +27,18 @@ if (is_post()) {
     } elseif ($target && $action === 'disable') {
         $dis = !$target['disabled'];
         DB::q('UPDATE users SET disabled = ?, updated_at = now() WHERE id = ?', [$dis, $target['id']]);
-        if ($dis) Auth::endUserSessions((int)$target['id']);
+        if ($dis) Auth::endUserSessions((int)$target['id'], 'user disabled');
         Audit::log($dis ? 'user.disable' : 'user.enable', 'user:' . $target['username']);
         flash($target['username'] . ($dis ? ' disabled.' : ' enabled.'));
     } elseif ($target && $action === 'reset_password') {
         $pw = Crypto::password();
         DB::q('UPDATE users SET password_hash = ?, must_change_password = true, failed_logins = 0, updated_at = now() WHERE id = ?', [password_hash($pw, PASSWORD_ARGON2ID), $target['id']]);
-        Auth::endUserSessions((int)$target['id']);
+        Auth::endUserSessions((int)$target['id'], 'password reset');
         Audit::log('user.reset_password', 'user:' . $target['username']);
         $shown = [$target['username'], $pw];
     } elseif ($target && $action === 'reset_otp') {
         DB::q('UPDATE users SET totp_secret_enc = NULL, totp_confirmed = false, totp_last_step = 0, updated_at = now() WHERE id = ?', [$target['id']]);
-        Auth::endUserSessions((int)$target['id']);
+        Auth::endUserSessions((int)$target['id'], 'OTP reset');
         Audit::log('user.reset_otp', 'user:' . $target['username']);
         flash("{$target['username']} enrols a new authenticator at the next sign-in.");
     } elseif ($target && $action === 'delete') {
@@ -72,8 +72,8 @@ page_start('Users', '/users');
       <td class="small"><?= h(fmt_time($x['last_login_at'])) ?> <?= h($x['last_login_ip']) ?></td>
       <td><?= h($x['sessions']) ?></td>
       <td class="text-end text-nowrap">
-        <?= post_button('/users', 'Reset password', ['action' => 'reset_password', 'id' => $x['id']], 'btn-outline-secondary btn-sm', "Reset the password of {$x['username']}? Their sessions end.") ?>
-        <?= post_button('/users', 'Reset OTP', ['action' => 'reset_otp', 'id' => $x['id']], 'btn-outline-secondary btn-sm', "Reset the authenticator of {$x['username']}?") ?>
+        <?= post_button('/users', 'Reset password', ['action' => 'reset_password', 'id' => $x['id']], 'btn-outline-secondary btn-sm', "Reset the password of {$x['username']}? Their sessions and MCP tokens end.") ?>
+        <?= post_button('/users', 'Reset OTP', ['action' => 'reset_otp', 'id' => $x['id']], 'btn-outline-secondary btn-sm', "Reset the authenticator of {$x['username']}? Their sessions and MCP tokens end.") ?>
         <?= post_button('/users', $x['disabled'] ? 'Enable' : 'Disable', ['action' => 'disable', 'id' => $x['id']], 'btn-outline-secondary btn-sm') ?>
         <?= post_button('/users', 'Delete', ['action' => 'delete', 'id' => $x['id']], 'btn-outline-danger btn-sm', "Delete {$x['username']}?") ?>
       </td></tr>

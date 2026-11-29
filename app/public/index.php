@@ -37,6 +37,13 @@ if ($path === '/healthz') {
     exit;
 }
 
+// The MCP endpoint (docs/mcp-connector.md §6): JSON only, also for its errors. No cookie is read.
+if ($path === '/mcp') {
+    set_exception_handler([Mcp::class, 'crash']);
+    if (!DB::available() || DB::schemaVersion() < PSPM_SCHEMA) Mcp::unavailable();
+    Mcp::handle();
+}
+
 if (!DB::available() || DB::schemaVersion() < PSPM_SCHEMA) {
     http_response_code(503);
     header('Retry-After: 30');
@@ -55,6 +62,7 @@ $routes = [
     '/logout'         => 'logout',
     '/reauth'         => 'reauth',
     '/account'        => 'account',
+    '/connector'      => 'connector',
     '/about'          => 'about',
     '/sites'          => 'sites',
     '/sites/edit'     => 'site_edit',

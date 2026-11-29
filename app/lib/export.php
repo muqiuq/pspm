@@ -10,7 +10,11 @@ final class Export
 {
     public const FORMAT_VERSION = 1;
 
-    /** section => label => [table, primary key, secret columns (column => 'raw'|'seal')] */
+    /**
+     * section => label => [table, primary key, secret columns (column => 'raw'|'seal')].
+     * Not exported: sessions, nonces, and mcp_tokens and mcp_calls (tokens belong to one box;
+     * Mcp::SECRET_COLUMNS lists these secrets plus the ones here).
+     */
     public const SECTIONS = [
         'users'      => ['users' => ['users', 'id', ['password_hash' => 'raw', 'totp_secret_enc' => 'seal']]],
         'settings'   => ['settings' => ['settings', 'key', []]],

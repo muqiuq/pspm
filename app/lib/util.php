@@ -32,6 +32,23 @@ function ksort_deep(mixed $v): mixed
     return $v;
 }
 
+/**
+ * JSON Merge Patch (RFC 7396): objects merge key by key, a list replaces the old value as a
+ * whole, null removes a key. An empty array is a list where the target holds a list, and an
+ * empty object (no change) where it holds an object: decoded JSON cannot tell [] from {}.
+ */
+function json_merge_patch(array $target, array $patch): array
+{
+    if (array_is_list($patch) && ($patch !== [] || array_is_list($target))) return $patch;
+    if ($target !== [] && array_is_list($target)) $target = [];
+    foreach ($patch as $k => $v) {
+        if ($v === null) unset($target[$k]);
+        elseif (is_array($v)) $target[$k] = json_merge_patch(is_array($target[$k] ?? null) ? $target[$k] : [], $v);
+        else $target[$k] = $v;
+    }
+    return $target;
+}
+
 /** Write a file atomically: temp file in the same directory, then rename. */
 function write_atomic(string $path, string $data, int $mode = 0640): void
 {

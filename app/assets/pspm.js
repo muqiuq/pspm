@@ -96,5 +96,44 @@
     if (p12.getAttribute('data-autostart')) save();
   }
 
+  // MCP tokens: "expires in 5 h 12 min", counted down from the seconds the server gave (the browser's clock does not matter).
+  // The words are mcp_left() in lib/layout.php.
+  var lefts = document.querySelectorAll('[data-left]');
+  if (lefts.length) {
+    var t0 = Date.now();
+    var words = function (s) {
+      if (s <= 0) return 'expired';
+      var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+      if (h > 0) return h + ' h ' + m + ' min';
+      return m > 0 ? m + ' min' : s + ' s';
+    };
+    var tick = function () {
+      var gone = Math.floor((Date.now() - t0) / 1000);
+      lefts.forEach(function (el) { el.textContent = words(parseInt(el.getAttribute('data-left'), 10) - gone); });
+    };
+    setInterval(tick, 1000);
+  }
+
+  // MCP connector → Tools: the search box filters the tools by every word typed (name, description, parameters, examples).
+  var search = document.querySelector('[data-tool-search]');
+  if (search) {
+    var tools = Array.prototype.slice.call(document.querySelectorAll('[data-tool]'));
+    tools.forEach(function (t) { t.pspmText = t.textContent.toLowerCase(); });
+    var count = document.querySelector('[data-tool-count]'), none = document.querySelector('[data-tool-none]');
+    var filter = function () {
+      var want = search.value.toLowerCase().split(/\s+/).filter(Boolean), shown = 0;
+      tools.forEach(function (t) {
+        var ok = want.every(function (w) { return t.pspmText.indexOf(w) >= 0; });
+        t.hidden = !ok;
+        if (ok) shown++;
+      });
+      document.querySelectorAll('[data-tool-group]').forEach(function (g) { g.hidden = !g.querySelector('[data-tool]:not([hidden])'); });
+      if (count) count.textContent = (want.length ? shown + ' of ' : '') + tools.length + (tools.length === 1 ? ' tool' : ' tools');
+      if (none) none.hidden = shown > 0;
+    };
+    search.addEventListener('input', filter);
+    if (search.value) filter();
+  }
+
   if (window.bootstrap) document.querySelectorAll('[data-bs-toggle="tooltip"]').forEach(function (el) { new window.bootstrap.Tooltip(el); });
 })();

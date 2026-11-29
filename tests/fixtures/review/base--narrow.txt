@@ -1,0 +1,9 @@
+Changes:
+  ~ site app.example.test: disabled, host names, routes
+  ~ site shop.example.test: access
+  ~ site printer.example.test: access lan,cleared → lan
+  - site off.example.test
+  - backend legacy
+  - trusted CA Staff CA
+  ~ setting admin_access
+  ~ setting lan_ranges

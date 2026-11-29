@@ -22,3 +22,4 @@ A site with a Let's Encrypt certificate is first served on port 80 only (it show
 - [Access policies and access links](/help/access)
 - [Applying, rollback, drift](/help/applying)
 - [Recovery](/help/recovery)
+- [MCP connector: Claude Code and VS Code](/help/mcp). Tokens, the reference of every tool and the setup for this box are on [MCP connector](/connector).

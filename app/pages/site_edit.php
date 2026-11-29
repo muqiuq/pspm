@@ -75,13 +75,7 @@ function site_from_post(): array
 if (is_post()) {
     Auth::require('admin');
     $in = site_from_post();
-    [$norm, $errors] = Validate::site($in, array_keys($backends));
-    $prov = Signin::providers();
-    if ($norm['access']['signin']['mode'] !== 'none' && !isset($prov[$norm['access']['signin']['provider']])) $errors['access.signin.provider'] = 'Choose a sign-in provider (Sign-in page).';
-    elseif ($norm['access']['signin']['mode'] !== 'none') {
-        $cd = $prov[$norm['access']['signin']['provider']]['cookie_domain'];
-        foreach ($norm['hosts'] as $h) if (!Signin::under($h, $cd)) $errors['access.signin.provider'] = "$h is outside the provider's cookie domain $cd.";
-    }
+    [$norm, $errors] = Model::prepareSite($in, $id);
     $form = $in + ['id' => $id];
     if (!$errors) {
         [$newId, $err] = Model::saveSite($id, $norm, post('updated_at') ?: null);

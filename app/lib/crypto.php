@@ -18,6 +18,12 @@ final class Crypto
         return self::$key = $key;
     }
 
+    /** A key for one purpose, derived from app.key (HKDF-SHA256), so a sealed value of one kind never opens as another. */
+    public static function derivedKey(string $label): string
+    {
+        return hash_hkdf('sha256', self::key(), SODIUM_CRYPTO_SECRETBOX_KEYBYTES, "pspm:$label");
+    }
+
     public static function seal(string $plain): string
     {
         $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);

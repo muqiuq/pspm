@@ -60,6 +60,8 @@ final class Notify
     {
         $cat = match (true) {
             (bool)preg_match('/^(user\.(create|create_admin|role|reset_password|reset_otp|disable|delete)|ca\.|cert\.issue)/', $action) => 'accounts',
+            // MCP: write tokens when created (read tokens only show on Activity), revocations by root's script
+            $action === 'mcp.token_create' && ($details['scope'] ?? '') === 'write', $action === 'mcp.token_revoke' && !empty($details['by_script']) => 'accounts',
             (bool)preg_match('/^(revision\.commit|apply\.)/', $action) => 'changes',
             default => null,
         };

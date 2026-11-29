@@ -1,0 +1,20 @@
+Changes:
+  ~ site app.example.test: host names, tls, routes, listeners, description
+  ~ site shop.example.test: proxy, routes
+  ~ site printer.example.test: access public → lan,cleared
+  ~ site off.example.test: disabled
+  - site partners.app.example.test
+  ~ backend app: servers, keepalive
+  ~ backend secure: tls_verify, response header buffer 64k → 128k
+  ~ backend legacy
+  - trusted CA Partner CA
+  ~ sign-in provider Example staff
+  - sign-in provider Partners
+  ~ setting admin_host
+  ~ setting admin_access
+  ~ setting acme_email
+  ~ setting lan_ranges
+  ~ setting hsts
+OPENS: site printer.example.test accepts more: lan, cleared
+OPENS: sign-in provider Example staff now uses tenant 11111111-2222-3333-4444-555555555555, client 66666666-7777-8888-9999-000000000000
+OPENS: admin host name: proxy.example.test

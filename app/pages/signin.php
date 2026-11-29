@@ -21,18 +21,18 @@ if (is_post()) {
         if (!$id && $secret === '') $errors['client_secret'] = 'The client secret from Entra (Certificates & secrets).';
         if ($secret !== '' && (strlen($secret) > 512 || preg_match('/[\s"\\\\]/', $secret))) $errors['client_secret'] = 'That does not look like a client secret.';
         if (!$errors) {
-            [$newId, $err] = Signin::save($id, $p, $secret !== '' ? $secret : null);
+            [$newId, $err] = Signin::save($id, $p, $secret !== '' ? $secret : null, post('updated_at') ?: null);
             if ($err) $errors['name'] = $err;
             else { flash('Provider saved. It takes effect with the next apply.'); redirect('/signin'); }
         }
-        $form = $in + ['id' => $id];
+        $form = $in + ['id' => $id, 'updated_at' => post('updated_at'), 'has_secret' => $id ? (Signin::provider($id)['has_secret'] ?? false) : false];
     } elseif ($a === 'rotate' && ($id = Validate::uuid(post('id')))) {
         Signin::rotateCookieSecret($id);
         flash('New cookie secret: every session of this provider ends with the next apply.');
         redirect('/signin');
     } elseif ($a === 'delete' && ($id = Validate::uuid(post('id')))) {
-        if ($used = Signin::users($id)) flash('Still used by: ' . implode(', ', $used), 'danger');
-        else { DB::q('DELETE FROM oauth_providers WHERE id = ?', [$id]); Audit::log('signin.delete', "provider:$id"); flash('Provider deleted.'); }
+        $err = Signin::delete($id, post('updated_at') ?: null);
+        flash($err ?? 'Provider deleted.', $err ? 'danger' : 'success');
         redirect('/signin');
     }
 }
@@ -50,7 +50,9 @@ page_start('Sign-in', '/signin');
       <div class="d-flex justify-content-between"><strong><?= h($p['name']) ?></strong>
         <span><?= $ready === true ? badge('green', 'running') : badge($users ? 'red' : 'grey', 'not running', 'The container answers /ready once applied and the identity provider is reachable') ?></span></div>
       <div>Sign-in host <code><?= h($p['signin_host']) ?></code> · cookie domain <code>.<?= h($p['cookie_domain']) ?></code> · port <?= h($p['port']) ?></div>
-      <div>Tenant <code><?= h($p['tenant_id']) ?></code> · client <code><?= h($p['client_id']) ?></code> <?= $p['has_secret'] ? '' : badge('red', 'no secret') ?></div>
+      <div>Tenant <code><?= h($p['tenant_id']) ?></code> · client <code><?= h($p['client_id']) ?></code></div>
+      <?php if (!$p['has_secret']): ?><div class="text-danger"><?= badge('red', 'Client secret missing') ?> Created without one (through MCP).
+        <a href="/signin?id=<?= h($p['id']) ?>">Enter the client secret</a>; Ready to apply waits until then.</div><?php endif; ?>
       <div>E-mail domains: <?= h(implode(', ', $p['email_domains'])) ?> · session <?= h($p['session_hours']) ?> h, re-check every <?= h($p['recheck_minutes']) ?> min</div>
       <div>Used by: <?= h(implode(', ', $users) ?: 'no site yet') ?></div>
       <div class="mt-1">
@@ -58,7 +60,7 @@ page_start('Sign-in', '/signin');
         <a class="btn btn-sm btn-outline-secondary" href="https://<?= h($p['signin_host']) ?>/oauth2/start?rd=https%3A%2F%2F<?= h($p['signin_host']) ?>%2F" target="_blank" rel="noopener">Test sign-in</a>
         <?php if ($fresh): ?>
         <?= post_button('/signin', 'End all sessions', ['action' => 'rotate', 'id' => $p['id']], 'btn-outline-secondary btn-sm', 'Rotate the cookie secret? Everyone signs in again after the next apply.') ?>
-        <?= post_button('/signin', 'Delete', ['action' => 'delete', 'id' => $p['id']], 'btn-outline-danger btn-sm', "Delete provider {$p['name']}?") ?>
+        <?= post_button('/signin', 'Delete', ['action' => 'delete', 'id' => $p['id'], 'updated_at' => $p['updated_at']], 'btn-outline-danger btn-sm', "Delete provider {$p['name']}?") ?>
         <?php endif; ?>
       </div>
     </div></div>
@@ -72,10 +74,13 @@ page_start('Sign-in', '/signin');
       'groups_claim' => 'groups', 'email_claim' => 'email', 'session_hours' => 24, 'recheck_minutes' => 60, 'start_url' => '']; ?>
     <h2 class="h6"><?= !empty($f['id']) ? 'Edit ' . h($f['name']) : 'Add a provider' ?></h2>
     <form method="post" class="card card-body" autocomplete="off"><?= csrf_field() ?><input type="hidden" name="action" value="save"><input type="hidden" name="id" value="<?= h($f['id'] ?? '') ?>">
+      <input type="hidden" name="updated_at" value="<?= h($f['updated_at'] ?? '') ?>">
       <?= f_text('name', 'Name', $f['name'], $errors, 'e.g. Example staff') ?>
       <div class="row"><div class="col-md-6"><?= f_text('tenant_id', 'Directory (tenant) ID', $f['tenant_id'], $errors) ?></div>
         <div class="col-md-6"><?= f_text('client_id', 'Application (client) ID', $f['client_id'], $errors) ?></div></div>
-      <?= f_text('client_secret', 'Client secret' . (!empty($f['id']) ? ' (empty: keep the current one)' : ''), '', $errors, 'Stored encrypted; never shown again.', 'password', '', ['autocomplete' => 'new-password']) ?>
+      <?php $missing = !empty($f['id']) && empty($f['has_secret']); ?>
+      <?= f_text('client_secret', 'Client secret' . ($missing ? ' (missing: enter it)' : (!empty($f['id']) ? ' (empty: keep the current one)' : '')), '', $errors,
+          'Stored encrypted; never shown again.' . ($missing ? ' Enter it and save; the other fields stay as they are.' : ''), 'password', '', ['autocomplete' => 'new-password']) ?>
       <div class="row"><div class="col-md-6"><?= f_text('signin_host', 'Sign-in host name', $f['signin_host'], $errors, 'e.g. auth.example.ch; its DNS must point here') ?></div>
         <div class="col-md-6"><?= f_text('cookie_domain', 'Cookie domain', $f['cookie_domain'], $errors, 'Empty: the parent of the sign-in host. Every site using this provider must be inside it.') ?></div></div>
       <?= f_text('email_domains', 'Accepted e-mail domains', implode(' ', (array)$f['email_domains']), $errors, 'Space separated, e.g. example.ch; * accepts every account of the tenant.') ?>

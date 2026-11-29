@@ -265,6 +265,24 @@ final class Renderer
         location = /login {
             limit_req zone=pspm_login burst=3 nodelay;
         $fcgi}
+        # MCP connector (docs/mcp-connector.md §6): JSON-RPC over POST, behind the same access policy
+        location = /mcp {
+            limit_req zone=pspm_mcp burst=20 nodelay;
+            client_max_body_size 256k;
+            client_body_buffer_size 256k;
+            error_page 413 @pspm_mcp_413;
+            error_page 429 @pspm_mcp_429;
+        $fcgi}
+        location @pspm_mcp_413 {
+            default_type application/json;
+            add_header Cache-Control no-store always;
+            return 413 '{"jsonrpc":"2.0","error":{"code":-32600,"message":"The request is larger than 256 KB."}}';
+        }
+        location @pspm_mcp_429 {
+            default_type application/json;
+            add_header Cache-Control no-store always;
+            return 429 '{"jsonrpc":"2.0","error":{"code":-32600,"message":"Too many requests: at most 5 per second. Wait a moment and try again."}}';
+        }
         location / {
             limit_req zone=pspm_ui burst=20 nodelay;
         $fcgi}

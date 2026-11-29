@@ -23,6 +23,7 @@ function page_start(string $title, string $active = ''): void
 {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
+    $flash = flash_render();   // before any output: it clears its cookie (a long navbar, e.g. with the MCP badge, fills PHP's output buffer)
     $u = Auth::user();
     $full = Auth::full();
     echo '<!doctype html><html lang="en" data-bs-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">';
@@ -44,9 +45,10 @@ function page_start(string $title, string $active = ''): void
             $cls = $active === $href ? ' active' : '';
             echo '<li class="nav-item"><a class="nav-link' . $cls . '" href="' . h($href) . '">' . h($label) . $badge . '</a></li>';
         }
-        echo '</ul><ul class="navbar-nav align-items-lg-center">' . theme_switch() . '<li class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" data-bs-toggle="dropdown">'
+        echo '</ul><ul class="navbar-nav align-items-lg-center">' . mcp_writing_badge() . theme_switch() . '<li class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" data-bs-toggle="dropdown">'
             . h($u['username']) . ' <span class="badge text-bg-secondary">' . h($u['role']) . '</span></a>'
             . '<ul class="dropdown-menu dropdown-menu-end"><li><a class="dropdown-item" href="/account">Account</a></li>'
+            . '<li><a class="dropdown-item" href="/connector">MCP connector</a></li>'
             . '<li><a class="dropdown-item" href="/about">About</a></li><li><hr class="dropdown-divider"></li>'
             . '<li><form method="post" action="/logout" class="px-3">' . csrf_field() . '<button class="btn btn-link p-0">Sign out</button></form></li></ul></li></ul></div>';
     } else {
@@ -54,8 +56,7 @@ function page_start(string $title, string $active = ''): void
         if ($u) echo '<li class="nav-item ms-2"><form method="post" action="/logout">' . csrf_field() . '<button class="btn btn-sm btn-outline-light">Sign out</button></form></li>';
         echo '</ul>';
     }
-    echo '</div></nav><main class="container-fluid pb-5">';
-    flash_render();
+    echo '</div></nav><main class="container-fluid pb-5">' . $flash;
 }
 
 /** Light / dark / auto switch for the navigation bar (theme.js applies it, pspm.js wires the buttons). */
@@ -107,6 +108,92 @@ function changes_badge(): string
     } catch (Throwable) { return $v = ''; }
 }
 
+// ---- MCP connector: the navbar badge, times left, the calls table (docs/mcp-connector.md §4, §5, §10)
+
+/**
+ * "MCP writing · 7 h 12 min" with Revoke, while MCP is switched on and a read-and-write token can write.
+ * Admins see everyone's write tokens (they may revoke any token); everyone else sees only their own.
+ * The time is the one left on the token that ends last. pspm.js counts it down.
+ */
+function mcp_writing_badge(): string
+{
+    try {
+        if (!Mcp::enabled()) return '';
+        $me = (int)(Auth::user()['id'] ?? 0);
+        $tokens = Dashboard::writeTokens();
+        if (!Auth::can('admin')) $tokens = array_values(array_filter($tokens, fn($t) => (int)$t['user_id'] === $me));
+    } catch (Throwable) { return ''; }
+    if (!$tokens) return '';
+    $left = max(array_map(fn($t) => (int)$t['expires_in_secs'], $tokens));
+    $back = local_path((string)($_SERVER['REQUEST_URI'] ?? '/'));
+    $items = '';
+    foreach ($tokens as $t) {
+        $items .= '<li class="px-3 py-1 small text-nowrap d-flex align-items-center justify-content-between gap-2"><span><strong>' . h($t['username']) . '</strong> · '
+            . h($t['label']) . ' · until ' . h(mcp_until($t['expires_at'])) . ' · ' . (int)$t['write_count'] . ' of ' . McpTokens::WRITE_CAP . ' writes</span>'
+            . post_button('/connector', 'Revoke', ['action' => 'revoke', 'id' => $t['id'], 'back' => $back], 'btn-outline-danger btn-sm',
+                "Revoke the token {$t['label']} of {$t['username']}? Its client stops working at once.") . '</li>';
+    }
+    return '<li class="nav-item dropdown me-lg-2" id="mcp-writing"><button class="nav-link dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">'
+        . '<span class="badge text-bg-warning">MCP writing · <span data-left="' . $left . '">' . h(mcp_left($left)) . '</span></span></button>'
+        . '<ul class="dropdown-menu dropdown-menu-end"><li><h6 class="dropdown-header">Read-and-write tokens that can write now</h6></li>' . $items
+        . '<li><hr class="dropdown-divider"></li><li><a class="dropdown-item" href="/connector">MCP connector → Tokens</a></li></ul></li>';
+}
+
+/** Time left in words: "7 h 12 min", "12 min", "40 s". pspm.js writes the same while it counts down. */
+function mcp_left(int $secs): string
+{
+    if ($secs <= 0) return 'expired';
+    $hrs = intdiv($secs, 3600);
+    $min = intdiv($secs % 3600, 60);
+    if ($hrs > 0) return "$hrs h $min min";
+    return $min > 0 ? "$min min" : "$secs s";
+}
+
+/** 17:42 today, otherwise with the date. */
+function mcp_until(?string $ts): string
+{
+    if (!$ts) return '—';
+    return fmt_time($ts, fmt_time($ts, 'Y-m-d') === date('Y-m-d') ? 'H:i' : 'Y-m-d H:i');
+}
+
+/** A path on this UI to send the browser back to; anything else becomes /. */
+function local_path(string $p): string
+{
+    return preg_match('~^/[A-Za-z0-9/_?=&.%-]*$~', $p) && !str_starts_with($p, '//') ? $p : '/';
+}
+
+/** MCP calls, newest first: one user's, or everyone's with $userId null; $before pages by id. */
+function mcp_calls(?int $userId, ?int $before = null, int $limit = 100): array
+{
+    return DB::all('SELECT c.id, c.at, c.user_id, u.username, t.label, c.method, c.tool, c.write, c.result, c.error, c.duration_ms, c.client,
+            host(c.ip) AS ip, c.redactor_hit
+        FROM mcp_calls c LEFT JOIN users u ON u.id = c.user_id LEFT JOIN mcp_tokens t ON t.id = c.token_id
+        WHERE (?::bigint IS NULL OR c.user_id = ?::bigint) AND (?::bigint IS NULL OR c.id < ?::bigint)
+        ORDER BY c.id DESC LIMIT ' . max(1, min(500, $limit)), [$userId, $userId, $before, $before]);
+}
+
+/** The calls as a table (MCP connector → Calls, Activity). $older: the link to the next page, or ''. */
+function mcp_calls_table(array $rows, bool $everyone, string $older = ''): string
+{
+    $lv = ['ok' => 'green', 'error' => 'amber', 'denied' => 'red', 'asked' => 'info', 'declined' => 'grey'];
+    $o = '<div class="table-responsive"><table class="table table-sm small align-middle"><thead><tr><th>When</th>' . ($everyone ? '<th>User</th>' : '')
+        . '<th>Token</th><th>Tool</th><th>Result</th><th>Duration</th><th>Client</th><th>Address</th></tr></thead><tbody>';
+    foreach ($rows as $r) {
+        $o .= '<tr><td class="text-nowrap">' . h(fmt_time($r['at'], 'Y-m-d H:i:s')) . '</td>'
+            . ($everyone ? '<td>' . ($r['username'] === null ? '<span class="text-muted">—</span>' : h($r['username'])) . '</td>' : '')
+            . '<td>' . h($r['label'] ?? '—') . '</td>'
+            . '<td>' . ($r['tool'] !== null ? '<code>' . h($r['tool']) . '</code>' : '<span class="text-muted">' . h($r['method']) . '</span>')
+            . ($r['write'] ? ' ' . badge('amber', 'write') : '') . '</td>'
+            . '<td>' . badge($lv[$r['result']] ?? 'grey', $r['result']) . ($r['redactor_hit'] ? ' ' . badge('red', 'redactor hit', 'A secret-shaped value was removed from the answer: a bug, please report it') : '')
+            . ($r['error'] !== null && $r['error'] !== '' ? '<div class="text-muted text-break">' . h(mb_substr($r['error'], 0, 200)) . '</div>' : '') . '</td>'
+            . '<td class="text-nowrap">' . ($r['duration_ms'] === null ? '—' : h($r['duration_ms']) . ' ms') . '</td>'
+            . '<td>' . h($r['client'] ?? '—') . '</td><td>' . h($r['ip'] ?? '—') . '</td></tr>';
+    }
+    if (!$rows) $o .= '<tr><td colspan="' . ($everyone ? 8 : 7) . '" class="text-muted">No calls in the last ' . McpTokens::PURGE_DAYS . ' days.</td></tr>';
+    $o .= '</tbody></table></div>';
+    return $o . ($older !== '' && count($rows) >= 100 ? '<a class="btn btn-sm btn-outline-secondary" href="' . h($older . end($rows)['id']) . '">Older</a>' : '');
+}
+
 // ---- one-line result after an action (the only thing ever shown on top of a page)
 
 function flash(string $msg, string $type = 'success'): void
@@ -115,14 +202,15 @@ function flash(string $msg, string $type = 'success'): void
         'httponly' => true, 'samesite' => 'Strict']);
 }
 
-function flash_render(): void
+/** The flash as HTML, its cookie cleared. Called before the page sends any output, because it sets a header. */
+function flash_render(): string
 {
     $c = $_COOKIE['__Host-pspm-flash'] ?? '';
-    if ($c === '') return;
+    if ($c === '') return '';
     setcookie('__Host-pspm-flash', '', ['expires' => 1, 'path' => '/', 'secure' => true, 'httponly' => true, 'samesite' => 'Strict']);
-    try { [$type, $msg] = json_dec((string)base64_decode($c)); } catch (Throwable) { return; }
+    try { [$type, $msg] = json_dec((string)base64_decode($c)); } catch (Throwable) { return ''; }
     $type = in_array($type, ['success', 'danger', 'warning', 'info'], true) ? $type : 'info';
-    echo '<div class="alert alert-' . $type . ' alert-dismissible py-2" role="status">' . h($msg)
+    return '<div class="alert alert-' . $type . ' alert-dismissible py-2" role="status">' . h($msg)
         . '<button type="button" class="btn-close py-2" data-bs-dismiss="alert"></button></div>';
 }
 

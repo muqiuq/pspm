@@ -35,7 +35,7 @@ try {
             if ($exists) {
                 DB::q("UPDATE users SET role = 'admin', disabled = false, password_hash = ?, must_change_password = true, failed_logins = 0, updated_at = now() WHERE id = ?",
                     [password_hash($pw, PASSWORD_ARGON2ID), $exists['id']]);
-                Auth::endUserSessions((int)$exists['id']);
+                Auth::endUserSessions((int)$exists['id'], 'password reset');
             } else {
                 DB::q("INSERT INTO users (username, role, password_hash, must_change_password) VALUES (?, 'admin', ?, true)", [$name, password_hash($pw, PASSWORD_ARGON2ID)]);
             }
@@ -51,7 +51,7 @@ try {
             }
             DB::q('UPDATE users SET password_hash = ?, must_change_password = true, failed_logins = 0, disabled = false, updated_at = now() WHERE id = ?',
                 [password_hash($pw, PASSWORD_ARGON2ID), $u['id']]);
-            $n = Auth::endUserSessions((int)$u['id']);
+            $n = Auth::endUserSessions((int)$u['id'], 'password reset');
             Audit::log('user.reset_password', 'user:' . $u['username'], ['by_script' => true]);
             echo "sessions ended: $n\n";
             if (in_array('--generate', $argv, true)) echo "PASSWORD=$pw\n";
@@ -59,7 +59,7 @@ try {
         case 'reset-otp':
             $u = find_user($name);
             DB::q('UPDATE users SET totp_secret_enc = NULL, totp_confirmed = false, totp_last_step = 0, failed_logins = 0, updated_at = now() WHERE id = ?', [$u['id']]);
-            $n = Auth::endUserSessions((int)$u['id']);
+            $n = Auth::endUserSessions((int)$u['id'], 'OTP reset');
             Audit::log('user.reset_otp', 'user:' . $u['username'], ['by_script' => true]);
             echo "OTP reset for {$u['username']}; sessions ended: $n. A new authenticator is enrolled at the next sign-in.\n";
             break;

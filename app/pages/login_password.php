@@ -15,6 +15,7 @@ if (is_post()) {
     if (!$errors) {
         DB::q('UPDATE users SET password_hash = ?, must_change_password = false, updated_at = now() WHERE id = ?',
             [password_hash($pw, PASSWORD_ARGON2ID), $u['id']]);
+        McpTokens::revokeUser((int)$u['id'], 'password changed');
         Audit::log('user.password', 'user:' . $u['username']);
         Auth::refresh();
         redirect(Auth::nextStep());

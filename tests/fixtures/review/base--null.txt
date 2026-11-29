@@ -1,0 +1,16 @@
+Changes:
+  - site app.example.test
+  - site shop.example.test
+  - site printer.example.test
+  - site off.example.test
+  - site intranet.example.test
+  - site team.example.test
+  - backend app
+  - backend secure
+  - backend legacy
+  - trusted CA Staff CA
+  - sign-in provider Example staff
+  ~ setting admin_host
+  ~ setting lan_ranges
+OPENS: admin host name: (none: the UI answers by IP to private addresses)
+OPENS: LAN ranges now include: 172.16.0.0/12

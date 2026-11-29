@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.2.5" src="https://img.shields.io/badge/version-0.2.5-2b6cb0">
+  <img alt="Version 0.3.0" src="https://img.shields.io/badge/version-0.3.0-2b6cb0">
   <img alt="Debian 13" src="https://img.shields.io/badge/Debian-13-a81d33">
   <img alt="nginx 1.26 with Lua" src="https://img.shields.io/badge/nginx-1.26_%2B_Lua-009639">
   <img alt="PHP 8.4" src="https://img.shields.io/badge/PHP-8.4-777bb4">
@@ -200,7 +200,7 @@ Then: add a backend, add a site, open *Changes*, click *Ready to apply*, and run
 | Debug bundle (one text file, secrets redacted) | `sudo /opt/pspm/install.sh report` |
 | Firewall kill switch | `sudo /opt/pspm/install.sh firewall off` / `on` |
 | UI through SSH | `ssh -L 9443:127.0.0.1:9443 root@<box>`, then `https://localhost:9443/` |
-| Recovery | `scripts/reset-password.sh`, `reset-otp.sh`, `create-admin.sh`, `unblock-ip.sh` |
+| Recovery | `scripts/reset-password.sh`, `reset-otp.sh`, `create-admin.sh`, `unblock-ip.sh`, `revoke-mcp.sh` |
 
 Every `install.sh` run writes `/var/log/pspm/install-<time>.log` (`install-latest.log` points to the newest): the
 machine, every command with its output, exit code and duration, the phases and a summary.
@@ -240,7 +240,7 @@ tests/        unit, nginx, smoke, e2e        docs/      design plan and notes
 
 | | |
 |---|---|
-| **Design** | [Design plan](docs/pspm-plan.md) · [AI security](docs/security-ai-improvements.md) · [MCP connector (plan)](docs/mcp-connector.md) |
+| **Design** | [Design plan](docs/pspm-plan.md) · [AI security](docs/security-ai-improvements.md) · [MCP connector](docs/mcp-connector.md) |
 | **In the UI** (*Help*) | [Getting started](app/help/index.md) · [Access](app/help/access.md) · [Applying, rollback, drift](app/help/applying.md) · [Sign-in with Microsoft](app/help/signin.md) · [Recovery](app/help/recovery.md) |
 
 ## Licence

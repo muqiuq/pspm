@@ -33,9 +33,63 @@ final class Settings
         return array_replace(self::GLOBAL_DEFAULTS, is_array($g) ? $g : []);
     }
 
-    public static function saveGlobal(array $g): void
+    /**
+     * The global settings MCP may write. The others decide who reaches the UI and /mcp: the
+     * admin host name, the admin access policy and the LAN ranges behind its condition lan.
+     */
+    public const MCP_WRITABLE = ['acme_email', 'tls_profile', 'security_headers', 'error_pages', 'hsts', 'rate_standard', 'rate_strict'];
+
+    /** The updated_at of the global settings (null: never saved), as a change passes it as expected. */
+    public static function globalUpdatedAt(): ?string
     {
-        self::set('global', array_intersect_key($g, self::GLOBAL_DEFAULTS));
+        $v = DB::val("SELECT updated_at FROM settings WHERE key = 'global'");
+        return $v === null ? null : (string)$v;
+    }
+
+    /**
+     * Save the global settings. $expected: the updated_at the form loaded ('' when there was
+     * none yet); null skips the check. Returns null, or why it was not saved.
+     */
+    public static function saveGlobal(array $g, ?string $expected = null): ?string
+    {
+        return DB::tx(function () use ($g, $expected) {
+            if ($expected !== null && (string)DB::val("SELECT updated_at FROM settings WHERE key = 'global' FOR UPDATE") !== $expected) {
+                return 'Someone else changed the settings meanwhile. Reload and edit again.';
+            }
+            self::set('global', array_intersect_key($g, self::GLOBAL_DEFAULTS));
+            return null;
+        });
+    }
+
+    /**
+     * MCP: change the global settings of MCP_WRITABLE with a merge patch; any other key is
+     * refused and keeps its stored value. Answer: see Model::outcome().
+     */
+    public static function updateProxySettings(string $expected, array $patch, bool $dryRun = false, array $audit = []): array
+    {
+        $res = fn(array $set) => Model::outcome('setting', ['id' => 'global'] + $set);
+        $fixed = array_values(array_intersect(array_keys($patch), array_diff(array_keys(self::GLOBAL_DEFAULTS), self::MCP_WRITABLE)));
+        if ($fixed) return $res(['error' => 'Not writable through MCP: ' . implode(', ', $fixed) . '. These decide who reaches the UI; change them on Settings in PSPM.']);
+        if ($x = Model::patchProblem($patch, 'proxy_settings')) return $res(['error' => $x]);
+        return Model::locked('setting', $dryRun, function (string $lock) use ($expected, $patch, $dryRun, $audit, $res) {
+            $r = DB::one("SELECT value, updated_at FROM settings WHERE key = 'global'$lock");
+            if ((string)($r['updated_at'] ?? '') !== $expected) return $res(['error' => Model::STALE['setting']]);
+            $stored = $r ? json_dec($r['value']) : [];
+            $before = array_replace(self::GLOBAL_DEFAULTS, array_intersect_key(is_array($stored) ? $stored : [], self::GLOBAL_DEFAULTS));
+            [$after, $errors] = Validate::global(json_merge_patch($before, $patch));
+            foreach (array_diff(array_keys(self::GLOBAL_DEFAULTS), self::MCP_WRITABLE) as $k) $after[$k] = $before[$k];
+            $errors = array_intersect_key($errors, array_flip(self::MCP_WRITABLE));   // the others are not this write's
+            $set = ['before' => $before, 'after' => $after, 'updated_at' => $r['updated_at'] ?? null];
+            if ($errors) return $res(['errors' => $errors] + $set);
+            $fields = Model::changedFields($before, $after);
+            if (!$fields) return $res(['ok' => true, 'notes' => ['Nothing changed.']] + $set);
+            if (!$dryRun) {
+                self::saveGlobal($after);
+                Audit::log('settings.update', 'settings:global', array_replace($audit, ['fields' => $fields]));
+                $set['updated_at'] = self::globalUpdatedAt();
+            }
+            return $res(['ok' => true] + $set);
+        });
     }
 
     public static function get(string $key, mixed $default = null): mixed
