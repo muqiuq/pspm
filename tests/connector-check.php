@@ -1,7 +1,8 @@
 <?php
 // The MCP connector page (docs/mcp-connector.md §4, §5, §10, §13 "the page" and "the reference")
 // against the smoke server: Tokens with re-authentication, shown once, All tokens; Tools generated
-// from the registry and checked per role against tools/list; Setup; Calls; the switch in Settings;
+// from the registry and checked per role against tools/list (with a read-and-write token, the tools
+// the registry marks outsider are withheld); Setup; Calls; the switch in Settings;
 // the navbar badge and the dashboard tile. Each user signs in through the UI like a person, with
 // password and code (the smoke client's way). Run by tests/smoke.sh.
 // Under PHP's built-in server this file is also the router of a second endpoint (127.0.0.1:8097)
@@ -70,6 +71,9 @@ function csrf(string $html): string { preg_match('/name="_csrf" value="([^"]+)"/
 
 const BASE = 'http://127.0.0.1:8080';
 const OFF = 'The MCP connector is switched off. An admin can switch it on in Settings → MCP connector.';
+// the notes on the Tools tab, as the registry words them (the literals: before the registry had them)
+define('WRITE_NOTE', McpTools::WRITE_NOTE);
+define('OUTSIDER_NOTE', McpTools::OUTSIDER_NOTE);
 
 /** One browser with its own cookies; the smoke client's req() per user. */
 final class Browser
@@ -151,7 +155,7 @@ function user(string $name, string $role): Browser
 function listed(string $url, string $token): array
 {
     $params = ['_meta' => ['io.modelcontextprotocol/protocolVersion' => Mcp::MODERN, 'io.modelcontextprotocol/clientInfo' => ['name' => 'connector-check', 'version' => '1'],
-        'io.modelcontextprotocol/clientCapabilities' => ['elicitation' => ['form' => new stdClass()]]]];
+        'io.modelcontextprotocol/clientCapabilities' => new stdClass()]];
     $ch = curl_init($url);
     curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_POST => true, CURLOPT_TIMEOUT => 20,
         CURLOPT_POSTFIELDS => json_encode(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list', 'params' => $params]),
@@ -164,14 +168,23 @@ function listed(string $url, string $token): array
     return $names;
 }
 
-/** The tools the Tools tab shows, and those marked "your role may call this". */
+/** The tools the Tools tab shows, those marked "your role may call this", and those withheld from the read-and-write token the page assumes. */
 function marked(string $html): array
 {
-    preg_match_all('/<article class="card mb-3" id="tool-([a-z0-9_]+)" data-tool="\1" data-yours="([01])">/', $html, $m, PREG_SET_ORDER);
+    preg_match_all('/<article class="card mb-3" id="tool-([a-z0-9_]+)" data-tool="\1" data-yours="([01])"( data-withheld="1")?>/', $html, $m, PREG_SET_ORDER);
     $all = array_column($m, 1);
     $yours = array_column(array_filter($m, fn($x) => $x[2] === '1'), 1);
-    sort($all); sort($yours);
-    return [$all, $yours];
+    $held = array_column(array_filter($m, fn($x) => ($x[3] ?? '') !== ''), 1);
+    sort($all); sort($yours); sort($held);
+    return [$all, $yours, $held];
+}
+
+/** The tools the registry marks outsider (their answer is mostly outsider-written text) that this role reaches. */
+function outsider(array $tools, string $role): array
+{
+    $n = array_map('strval', array_keys(array_filter($tools, fn($t) => (bool)($t['outsider'] ?? false) && (Auth::ROLES[$role] ?? 0) >= Auth::ROLES[$t['role']])));
+    sort($n);
+    return $n;
 }
 
 /** One tool's card on the Tools tab. */
@@ -306,7 +319,10 @@ DB::q("UPDATE mcp_calls SET at = at - interval '31 days' WHERE redactor_hit");
 check(!str_contains($admin->page('/'), 'MCP writing'), 'no badge while no write token is valid');
 $admin->reauth();
 $b = $admin->page('/connector');
-check(str_contains($b, 'id="scope_write" value="write">') && !str_contains($b, 'Your role cannot change the configuration.'), 'an admin may choose Read and write');
+check(str_contains($b, 'id="scope_write" value="write">') && !str_contains($b, 'Your role cannot change the configuration.')
+    && str_contains($b, 'It saves without asking and gets no outsider-written data, so read security data with a read token.') && !str_contains($b, 'asks you in the client'),
+    'an admin may choose Read and write: it saves without asking and gets no outsider-written data');
+check(str_contains($b, '<strong>Two tokens, two sessions.</strong>'), 'Tokens: two tokens, two sessions (from app/help/mcp.md)');
 [$c, $b] = $admin->post('/connector', ['action' => 'create', 'label' => 'cc write', 'scope' => 'write']);
 preg_match('/value="(pspm_mcp_[A-Za-z0-9_-]{43})" id="newtoken"/', $b, $m);
 $AW = $m[1] ?? '';
@@ -338,23 +354,40 @@ check(preg_match('#<tr data-token="' . $row['id'] . '" class="table-secondary" d
 // ---- Tools: the registry, per role
 $O = McpTokens::create($operator->id, 'cc operator', 'read')['token'];
 $V2 = McpTokens::create($viewer->id, 'cc viewer 2', 'read')['token'];
+$AR = McpTokens::create($admin->id, 'cc admin read', 'read')['token'];
 /**
  * The Tools tab of $base against its registry: exactly the registry; per role, the tools marked "your role may call this"
- * equal tools/list with that role's token; every tool with its texts, every parameter, the examples, the errors, its page.
- * Returns the admin's page.
+ * equal tools/list with that role's token. With a read-and-write token (the admin's page) the tools the registry marks
+ * outsider are withheld and marked as for a read token, and the admin's read token lists exactly those and the read tools
+ * marked. Every tool with its texts, every parameter, the examples, the errors, its page. Returns the admin's page.
  */
 function toolsTab(string $base, array $tools, array $who, string $label): string
 {
     $names = array_map('strval', array_keys($tools));
     sort($names);
     $html = '';
-    foreach ($who as [$br, $tok, $what]) {
+    foreach ($who as [$br, $tok, $what, $readTok]) {
         $html = $br->page("$base/connector?tab=tools");
-        [$all, $yours] = marked($html);
+        [$all, $yours, $held] = marked($html);
         check($all === $names, "$label, $br->user: the Tools tab lists exactly the registry (" . count($all) . ' tools)');
         $list = listed("$base/mcp", $tok);
         check($list !== [] && $yours === $list, "$label, $br->user: the tools marked \"your role may call this\" equal tools/list with $what (" . implode(', ', $list) . ')'
             . ($yours === $list ? '' : ': page ' . implode(', ', $yours)));
+        $want = $readTok === null ? [] : outsider($tools, (string)DB::val('SELECT role FROM users WHERE id = ?', [$br->id]));
+        check($held === $want, "$label, $br->user: withheld from $what: " . ($want ? implode(', ', $want) . ' (the registry\'s outsider tools)' : 'none')
+            . ($held === $want ? '' : ': page ' . (implode(', ', $held) ?: 'none')));
+        if ($readTok === null) continue;
+        $both = [...array_filter($yours, fn($n) => $tools[$n]['kind'] === 'read'), ...$held];
+        sort($both);
+        $rl = listed("$base/mcp", $readTok);
+        check($rl === $both, "$label, $br->user: tools/list with a read token of the same user is the read tools marked plus the withheld ones (" . count($rl) . ' tools)'
+            . ($rl === $both ? '' : ': page ' . implode(', ', $both) . ' / tools/list ' . implode(', ', $rl)));
+        foreach ($held as $n) {
+            check(str_contains(card($html, $n), 'not with a read-and-write token') && str_contains(card($html, $n), 'with a read token your role may call this'),
+                "$label, $br->user: $n is marked \"not with a read-and-write token\" and \"with a read token your role may call this\"");
+        }
+        check(!$held || str_contains($html, implode(' and ', array_map(fn($n) => '<code>' . $n . '</code>', $held)) . ' only come with a read token'),
+            "$label, $br->user: the Tools tab says which tools only come with a read token");
     }
     foreach ($tools as $n => $t) {
         $cd = card($html, (string)$n);
@@ -363,14 +396,16 @@ function toolsTab(string $base, array $tools, array $who, string $label): string
             h(json_enc($t['example_answer'], true))] as $want) if (!str_contains($cd, $want)) $miss[] = mb_substr(html_entity_decode($want), 0, 40);
         foreach (params($t['input']) as $p => $d) if (!str_contains($cd, '<tr data-param="' . h($p) . '">') || !str_contains($cd, '<td>' . h((string)$d) . '</td></tr>')) $miss[] = "parameter $p";
         foreach ($t['errors'] as $code => $sentence) if (!str_contains($cd, h($sentence))) $miss[] = "error $code";
-        if ($t['kind'] === 'write' && !str_contains($cd, 'Needs a read-and-write token, the admin role and a confirmation in the client.')) $miss[] = 'the write sentence';
+        if ($t['kind'] === 'write' && !str_contains($cd, h(WRITE_NOTE))) $miss[] = 'the write sentence';
+        if ((bool)($t['outsider'] ?? false) !== str_contains($cd, h(OUTSIDER_NOTE))) $miss[] = ($t['outsider'] ?? false) ? 'the outsider sentence' : 'no outsider sentence';
+        if (str_contains($cd, 'confirmation in the client')) $miss[] = 'no confirmation in the client';
         if (isset($t['input']['properties']['expected']) && !str_contains($cd, 'pass the <code>updated_at</code> from')) $miss[] = 'the updated_at sentence';
         if (!str_contains($cd, 'Mirrors: <a href="' . h($t['page']) . '">') && str_starts_with($t['page'], '/')) $miss[] = 'the link to its page';
         check($miss === [], "$label: $n with title, description, answer, every parameter, examples, errors and its page" . ($miss ? ' — missing: ' . implode(', ', $miss) : ''));
     }
     return $html;
 }
-$who = [[$viewer, $V2, 'a read token'], [$operator, $O, 'a read token'], [$admin, $AW, 'a read-and-write token']];
+$who = [[$viewer, $V2, 'a read token', null], [$operator, $O, 'a read token', null], [$admin, $AW, 'a read-and-write token', $AR]];
 toolsTab(BASE, $tools, $who, 'Tools');
 $html = $admin->page('/connector?tab=tools');
 
@@ -389,8 +424,10 @@ foreach (['<tr data-param="changes.access.signin.mode">' => 'nested objects', '<
     isset($tools['get_site']) ? '<a href="#tool-get_site"><code>get_site</code></a> as <code>expected</code>' : 'from <code>get_site</code> as <code>expected</code>' => 'the read tool whose updated_at it needs'] as $want => $what) {
     check(str_contains($cd, $want), "Tools, a larger registry: $what");
 }
-check(!str_contains($demo, 'data-yours="0">') && str_contains(card($demo, 'demo_admin_read'), 'Needs admin') && str_contains(card($demo, 'demo_list_things'), 'Needs operator or admin')
-    && str_contains(card($demo, 'demo_list_things'), 'format date-time'), 'Tools, a larger registry: the role each tool needs; an admin may call every tool');
+[$dAll, $dYours, $dHeld] = marked($demo);
+check(array_values(array_diff($dAll, $dYours)) === $dHeld && str_contains(card($demo, 'demo_admin_read'), 'Needs admin') && str_contains(card($demo, 'demo_list_things'), 'Needs operator or admin')
+    && str_contains(card($demo, 'demo_list_things'), 'format date-time'), 'Tools, a larger registry: the role each tool needs; an admin may call every tool'
+    . ($dHeld ? ' (' . implode(', ', $dHeld) . ' with a read token)' : ''));
 check(str_contains($demo, '<strong>Write: sites and routes:</strong>') && strpos($demo, '<h2 class="h5">Security</h2>') < strpos($demo, '<h2 class="h5">Write: sites and routes</h2>'),
     'Tools, a larger registry: grouped in the order of McpTools::GROUPS, with an index');
 $vd = $viewer->page('http://127.0.0.1:8097/connector?tab=tools');
@@ -412,7 +449,9 @@ foreach (['value="http://127.0.0.1:8080/mcp" id="mcpurl"' => 'the URL the browse
     'security find-generic-password -s pspm-mcp -w' => 'the helper reads the keychain',
     "\n# t=\$(secret-tool lookup service pspm-mcp) || exit 1" => 'the helper keeps its comment lines (the Linux variant)', 'security add-generic-password -U -a pspm -s pspm-mcp -w' => 'the daily step, macOS',
     'secret-tool store --label=' => 'the daily step, Linux', '&quot;type&quot;: &quot;promptString&quot;' => 'VS Code: mcp.json with a promptString input',
-    'Bearer ${input:pspm-token}' => 'VS Code: the header from the input', 'NODE_EXTRA_CA_CERTS=/path/to/pspm-ip.crt' => 'NODE_EXTRA_CA_CERTS'] as $want => $what) {
+    'Bearer ${input:pspm-token}' => 'VS Code: the header from the input', 'NODE_EXTRA_CA_CERTS=/path/to/pspm-ip.crt' => 'NODE_EXTRA_CA_CERTS',
+    'Keep the write tools out of the allow rules to keep Claude Code' => 'Claude Code: its permission settings decide whether it asks before a write tool',
+    'with the tick <em>I reviewed what was changed through MCP</em>' => 'nothing goes live before Ready to apply on Changes, with the MCP tick, and install.sh'] as $want => $what) {
     check(str_contains($b, $want), "Setup: $what");
 }
 $crtFile = is_readable(PSPM_STATUS . '/ip.crt') ? PSPM_STATUS . '/ip.crt' : PSPM_ETC . '/tls/ip.crt';

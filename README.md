@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.4.0" src="https://img.shields.io/badge/version-0.4.0-2b6cb0">
+  <img alt="Version 0.5.0" src="https://img.shields.io/badge/version-0.5.0-2b6cb0">
   <img alt="Debian 13" src="https://img.shields.io/badge/Debian-13-a81d33">
   <img alt="nginx 1.26 with Lua" src="https://img.shields.io/badge/nginx-1.26_%2B_Lua-009639">
   <img alt="PHP 8.4" src="https://img.shields.io/badge/PHP-8.4-777bb4">

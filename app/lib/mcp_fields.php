@@ -51,7 +51,7 @@ final class McpFields
 
     public const SITE = [
         'enabled' => ['Whether nginx serves the site. A disabled site keeps its configuration but answers nothing.', ['null' => false]],
-        'description' => ['A note for admins, shown in the site list. Free text: the confirmation shows only that it changed.', ['maxLength' => 200]],
+        'description' => ['A note for admins, shown in the site list. Free text: the summary of a write shows only that it changed.', ['maxLength' => 200]],
         'hosts' => ['The host names the site answers, the primary one first: hosts[0] names the site. 1–50 names; none may be another site\'s, the admin host name or a sign-in host.',
             ['maxItems' => 50, 'items' => self::HOST]],
         'tls' => 'TLS of the site.',

@@ -54,7 +54,7 @@ mkc /etc/letsencrypt/live/pspm-app-example-ch/fullchain.pem /etc/letsencrypt/liv
 mkc /etc/letsencrypt/live/pspm-admin/fullchain.pem /etc/letsencrypt/live/pspm-admin/privkey.pem proxy.example.ch
 mkc /etc/pspm/tls/ip.crt /etc/pspm/tls/ip.key 127.0.0.1
 mkdir -p /var/lib/pspm/state /var/www/acme && nginx -t -q -p /tmp/pki-release/ -c nginx.conf && echo "ok   nginx -t with the client CA bundle"
-php /src/tests/mcp-check.php   # the MCP connector: tokens, protocol, the confirmation round trip
+php /src/tests/mcp-check.php   # the MCP connector: tokens, protocol, writes on every revision, no outsider data for write tokens
 echo "--- open changes, history, dashboard tiles" && php /src/tests/changes-check.php
 php /src/tests/mcp-write-check.php   # the MCP write tools: every tool over /mcp, every field against the UI, the Changes tick
 php /src/tests/mcp-read-check.php   # the MCP read tools: canaries, column classification, roles, untrusted text, paging

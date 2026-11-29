@@ -17,10 +17,13 @@ declare(strict_types=1);
  *   errors                        code => the sentence the client gets
  *   annotations                   MCP tool annotations (the registry sets readOnlyHint itself)
  *   handler                       fn(array $args, McpContext $ctx): array — the answer
- *   prepare (write tools)         fn(array $args, McpContext $ctx): array — either ['errors' => [field => sentence]]
- *                                 or ['summary' => ['title' => …, 'opens' => [], 'attention' => [], 'item' => '…',
- *                                 'detail' => [lines]], 'confirm' => 'Save this change'|'Delete']; built from
- *                                 validated fields only, never free text from the arguments
+ *   prepare (write tools)         fn(array $args, McpContext $ctx): array — the validation, a dry run that saves
+ *                                 nothing: either ['errors' => [field => sentence]] (nothing is saved) or
+ *                                 ['summary' => ['opens' => [], 'attention' => [], 'item' => '…', 'detail' => [lines]]],
+ *                                 what the write saves, built from validated fields only, never free text from the
+ *                                 arguments; Mcp puts it into the write's answer as summary (lines)
+ *   outsider (read tools, opt.)   true: the answer is mostly text that outsiders wrote (request paths, user agents,
+ *                                 reasons derived from them). A token that can write never gets such a tool (§9)
  *
  * Handlers throw McpToolError with the sentence for the client. Arguments are validated against
  * `input` before `prepare` and `handler` run; unknown arguments are refused.
@@ -48,6 +51,11 @@ final class McpTools
     public const KEYWORDS = ['type', 'required', 'properties', 'additionalProperties', 'enum', 'const', 'items',
         'minimum', 'maximum', 'minLength', 'maxLength', 'minItems', 'maxItems', 'pattern'];
     public const ANNOTATION_KEYWORDS = ['description', 'title', 'default', 'examples', 'format', '$schema'];
+
+    /** What every write tool says it needs and does (tools/list and the Tools tab). */
+    public const WRITE_NOTE = 'Needs a read-and-write token and the admin role. Saves to the working copy straight away; nothing goes live before Ready to apply on Changes and install.sh.';
+    /** What a tool flagged outsider says (the Tools tab). */
+    public const OUTSIDER_NOTE = 'A read-and-write token does not get this tool: its answer is mostly text that outsiders wrote. Use a read token.';
 
     private static ?array $base = null;
     private static array $extra = [];
@@ -88,8 +96,31 @@ final class McpTools
     /** May this context call (and so list) the tool? The role is the one read fresh for this call. */
     public static function allowed(array $tool, McpContext $ctx): bool
     {
+        return self::reaches($tool, $ctx) && !self::withheld($tool, $ctx);
+    }
+
+    /** The role and the scope reach the tool: the role it needs; for a write tool, a read-and-write token of an admin. */
+    private static function reaches(array $tool, McpContext $ctx): bool
+    {
         if ((Auth::ROLES[$ctx->role] ?? 0) < Auth::ROLES[$tool['role']]) return false;
         return $tool['kind'] === 'read' || $ctx->canWrite();
+    }
+
+    /**
+     * A tool whose answer is mostly outsider-written text, and a token that can write (scope
+     * write, whatever the role is now): withheld, though the role reaches it (docs/mcp-connector.md
+     * §9). The call gets withheldSentence(), not the unknown-tool error.
+     */
+    public static function withheld(array $tool, McpContext $ctx): bool
+    {
+        return !empty($tool['outsider']) && $ctx->writeToken() && self::reaches($tool, $ctx);
+    }
+
+    /** The sentence a withheld call gets: the tools a token that can write does not get, and what to do. */
+    public static function withheldSentence(): string
+    {
+        return 'A token that can write does not read outsider-written data (' . implode(', ', array_keys(array_filter(self::all(), fn($t) => !empty($t['outsider']))))
+            . '). Use a read token for that.';
     }
 
     /** The tools the context may call, keyed by name. */
@@ -101,13 +132,10 @@ final class McpTools
     /** A tool as tools/list sends it. */
     public static function listEntry(array $t): array
     {
-        $write = $t['kind'] === 'write';
         $desc = rtrim($t['description']) . "\n\nAnswer: " . $t['output'];
-        if ($write) $desc .= "\n\nNeeds a read-and-write token, the admin role and a confirmation in the client. Saves to the working copy only.";
-        $e = ['name' => $t['name'], 'title' => $t['title'], 'description' => $desc, 'inputSchema' => self::jsonSchema($t['input']),
+        if ($t['kind'] === 'write') $desc .= "\n\n" . self::WRITE_NOTE;
+        return ['name' => $t['name'], 'title' => $t['title'], 'description' => $desc, 'inputSchema' => self::jsonSchema($t['input']),
             'annotations' => (object)$t['annotations']];
-        if ($write) $e['_meta'] = ['anthropic/requiresUserInteraction' => true];
-        return $e;
     }
 
     /** Empty "properties" must reach the client as {} and not []. */
@@ -140,6 +168,9 @@ final class McpTools
         self::checkSchema($t['input'], 'input', $bad);
         $t['input'] += ['properties' => [], 'additionalProperties' => false];
         if ($e = self::validate($t['input'], $t['example_call'])) throw $bad('the example call does not match the input: ' . implode(' ', $e));
+        if (!is_bool($t['outsider'] ?? false)) throw $bad('outsider is true or false');
+        $t['outsider'] = $t['outsider'] ?? false;
+        if ($t['outsider'] && $t['kind'] !== 'read') throw $bad('only a read tool returns outsider-written text');
         if ($t['kind'] === 'write') {
             if ($t['role'] !== 'admin') throw $bad('write tools need the admin role');
             if (!is_callable($t['prepare'] ?? null)) throw $bad('a write tool needs prepare');

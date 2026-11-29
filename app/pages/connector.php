@@ -149,7 +149,7 @@ if ($tab === 'tokens') {
                 . '<div class="form-check"><input class="form-check-input" type="radio" name="scope" id="scope_write" value="write"' . ($admin ? ($w ? ' checked' : '') : ' disabled') . '>'
                 . '<label class="form-check-label" for="scope_write">Read and write</label><div class="form-text mt-0">'
                 . ($admin ? 'Also changes sites, routes, backends, sign-in providers and proxy settings in the working copy, at most ' . McpTokens::WRITE_CAP
-                    . ' times. Every write asks you in the client first.' : 'Your role cannot change the configuration.')
+                    . ' times. It saves without asking and gets no outsider-written data, so read security data with a read token.' : 'Your role cannot change the configuration.')
                 . '</div></div></div><button class="btn btn-primary btn-sm">Create token</button>'
                 . '<span class="small text-muted ms-2">The next token asks for password and code again.</span></form>';
         }
@@ -277,9 +277,16 @@ if ($tab === 'tools') {
         echo '<div class="alert alert-danger">The tool registry has an error, so no tool can be listed: ' . h($e->getMessage()) . '</div>';
     }
     // a context like a call of this user: admins as with a read-and-write token, everyone else as with a read token
-    $ctx = new McpContext(user: ['id' => $me, 'username' => $u['username'], 'role' => $u['role']], role: $u['role'],
-        token: ['id' => '', 'label' => '', 'prefix' => '', 'scope' => $admin ? 'write' : 'read', 'expires_at' => '', 'write_count' => 0],
-        actor: $u['username'] . ' (MCP)', clientName: null, clientVersion: null, protocol: Mcp::MODERN, canElicit: true);
+    $ctxArgs = ['user' => ['id' => $me, 'username' => $u['username'], 'role' => $u['role']], 'role' => $u['role'],
+        'token' => ['id' => '', 'label' => '', 'prefix' => '', 'scope' => $admin ? 'write' : 'read', 'expires_at' => '', 'write_count' => 0],
+        'actor' => $u['username'] . ' (MCP)', 'clientName' => null, 'clientVersion' => null, 'protocol' => Mcp::MODERN];
+    $ctx = new McpContext(...$ctxArgs);
+    // tools whose answer is mostly outsider-written text (get_security, get_ai_log): a read-and-write token does not get them
+    $outsider = array_map('strval', array_keys(array_filter($tools, fn($t) => (bool)($t['outsider'] ?? false))));
+    sort($outsider);
+    $withheld = fn(array $t) => McpTools::withheld($t, $ctx);
+    $writeNote = McpTools::WRITE_NOTE;
+    $outsiderNote = McpTools::OUTSIDER_NOTE;
     $byGroup = [];
     foreach ($tools as $t) $byGroup[$t['group']][] = $t;
     $readFor = ['write_sites' => 'get_site', 'write_backends' => 'get_backend', 'write_signin' => 'list_signin_providers', 'write_settings' => 'get_settings'];
@@ -303,15 +310,14 @@ if ($tab === 'tools') {
       </div></div></div>
       <div class="col-lg-6"><div class="card h-100"><div class="card-header"><h2 class="h6">Protocol and limits</h2></div><div class="card-body small">
         <ul class="mb-0">
-          <li>Protocol revisions: <strong><?= h(Mcp::MODERN) ?></strong> (current; writes need it, because their confirmation uses its round trip),
-            and <?= h(implode(', ', Mcp::LEGACY)) ?> for clients that start with <code>initialize</code> (read only).</li>
+          <li>Protocol revisions: <strong><?= h(Mcp::MODERN) ?></strong> (current), and <?= h(implode(', ', Mcp::LEGACY)) ?> for clients that start
+            with <code>initialize</code>. Reading and writing work the same on all of them: a write is one call that saves to the working copy.</li>
           <li>Streamable HTTP: one JSON-RPC request per POST to <code>/mcp</code>, answered with JSON, never a stream. Tools only.</li>
           <li>Requests at most <?= intdiv(Mcp::MAX_BODY, 1024) ?> KB; a call stops after 30 seconds.</li>
           <li>Answers at most <?= intdiv(Mcp::MAX_ANSWER, 1024) ?> KB, otherwise shortened and marked <code>truncated: true</code>.</li>
           <li>Lists: <?= $lim('LIST_DEFAULT', 50) ?> items by default, at most <?= $lim('LIST_MAX', 500) ?>, with <code>next_cursor</code> for the next page.</li>
           <li>Rate: 5 requests per second per address, bursts of 20.</li>
-          <li>Tokens: valid <?= McpTokens::LIFETIME_HOURS ?> hours, at most <?= McpTokens::MAX_PER_USER ?> per user; at most <?= McpTokens::WRITE_CAP ?> writes per read-and-write token.
-            A confirmation in the client is good for <?= intdiv(Mcp::STATE_TTL, 60) ?> minutes, once.</li>
+          <li>Tokens: valid <?= McpTokens::LIFETIME_HOURS ?> hours, at most <?= McpTokens::MAX_PER_USER ?> per user; at most <?= McpTokens::WRITE_CAP ?> writes per read-and-write token.</li>
         </ul>
       </div></div></div>
       <div class="col-12"><div class="card"><div class="card-header"><h2 class="h6">Server instructions</h2><div class="small text-muted">What every client gets when it connects, word for word.</div></div>
@@ -322,7 +328,8 @@ if ($tab === 'tools') {
       <div class="col-auto small text-muted" data-tool-count><?= count($tools) . (count($tools) === 1 ? ' tool' : ' tools') ?></div>
     </div>
     <p class="small text-muted">Generated from the registry the client gets its tool list from, so it cannot differ from what the client sees.
-      Tools marked <?= badge('green', 'your role may call this') ?> are in your role's tool list<?= $admin ? ' (write tools: with a read-and-write token)' : '' ?>.</p>
+      Tools marked <?= badge('green', 'your role may call this') ?> are in your role's tool list<?= $admin ? ' with a read-and-write token' : '' ?>.
+      <?php if ($outsider): ?><?= implode(' and ', array_map(fn($n) => '<code>' . h($n) . '</code>', $outsider)) ?> only come with a read token: a read-and-write token gets no outsider-written data.<?php endif; ?></p>
     <nav class="small mb-4" id="tool-index"><?php foreach (McpTools::GROUPS as $g => $gl): if (empty($byGroup[$g])) continue; ?>
       <div><strong><?= h($gl) ?>:</strong> <?= implode(' · ', array_map(fn($t) => '<a href="#tool-' . h($t['name']) . '"><code>' . h($t['name']) . '</code></a>', $byGroup[$g])) ?></div>
     <?php endforeach; ?></nav>
@@ -332,14 +339,17 @@ if ($tab === 'tools') {
         echo '<section class="mb-4" data-tool-group><h2 class="h5">' . h($gl) . '</h2>';
         foreach ($byGroup[$g] as $t) {
             $write = $t['kind'] === 'write';
-            $yours = McpTools::allowed($t, $ctx);
+            $held = $withheld($t);   // an admin's role reaches it, but not with the read-and-write token the page assumes
+            $yours = !$held && McpTools::allowed($t, $ctx);
             $props = $t['input']['properties'] ?? [];
-            echo '<article class="card mb-3" id="tool-' . h($t['name']) . '" data-tool="' . h($t['name']) . '" data-yours="' . ($yours ? '1' : '0') . '">'
+            echo '<article class="card mb-3" id="tool-' . h($t['name']) . '" data-tool="' . h($t['name']) . '" data-yours="' . ($yours ? '1' : '0') . '"' . ($held ? ' data-withheld="1"' : '') . '>'
                 . '<div class="card-header d-flex flex-wrap gap-2 align-items-center"><h3 class="h6 mb-0"><code>' . h($t['name']) . '</code> · ' . h($t['title']) . '</h3>'
                 . ($write ? badge('amber', 'Write') : badge('info', 'Read')) . badge('grey', ($roleWords[$t['role']] ?? $t['role']))
-                . ($yours ? badge('green', 'your role may call this') : badge('grey', 'not for your role (' . $u['role'] . ')')) . '</div><div class="card-body small">';
+                . ($held ? badge('grey', 'not with a read-and-write token') . badge('green', 'with a read token your role may call this')
+                    : ($yours ? badge('green', 'your role may call this') : badge('grey', 'not for your role (' . $u['role'] . ')'))) . '</div><div class="card-body small">';
             echo '<p class="mb-2">' . nl2br(h($t['description'])) . '</p><p class="mb-2"><strong>Answer:</strong> ' . h($t['output']) . '</p>';
-            if ($write) echo '<p class="mb-2 text-warning-emphasis">Needs a read-and-write token, the admin role and a confirmation in the client. Saves to the working copy only.</p>';
+            if ($write) echo '<p class="mb-2 text-warning-emphasis">' . h($writeNote) . '</p>';
+            if (in_array($t['name'], $outsider, true)) echo '<p class="mb-2 text-warning-emphasis">' . h($outsiderNote) . '</p>';
             if (isset($props['expected'])) {
                 $rt = $readFor[$t['group']] ?? null;
                 $rl = $rt && isset($tools[$rt]) ? '<a href="#tool-' . h($rt) . '"><code>' . h($rt) . '</code></a>' : ($rt ? '<code>' . h($rt) . '</code>' : 'the matching read tool');

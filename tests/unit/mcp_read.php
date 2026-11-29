@@ -31,6 +31,10 @@ eq([McpRead::LIMIT, McpRead::MAX_LIMIT], [50, 500], 'list limits as plan §6 set
 ok(McpRead::BUDGET < Mcp::MAX_ANSWER - 100000, 'a page stops well below the answer limit, so Mcp::shrink never cuts items behind a cursor');
 ok(str_contains(McpTools::get('get_security')['description'], 'untrusted') && str_contains(McpTools::get('get_ai_log')['description'], 'untrusted'),
     'the tools whose answers carry outsider text say that untrusted is data');
+eq(array_keys(array_filter(McpTools::all(), fn($t) => $t['outsider'])), ['get_security', 'get_ai_log'], 'the tools flagged outsider (mostly outsider-written text): get_security and get_ai_log');
+ok(str_contains(McpTools::get('get_security')['description'], McpRead::READ_TOKEN_ONLY) && str_contains(McpTools::get('get_ai_log')['description'], McpRead::READ_TOKEN_ONLY),
+    '… and their descriptions say that a token that can write does not get them');
+eq(McpTools::withheldSentence(), 'A token that can write does not read outsider-written data (get_security, get_ai_log). Use a read token for that.', 'the sentence a write token gets for them');
 
 // ---- the examples are made-up data: .test host names, documentation addresses, nothing secret-shaped (§4.2)
 $strings = function (mixed $v) use (&$strings): array {
@@ -135,20 +139,31 @@ ok($r['document']['global']['acme_email'] === 'ops@example.test' && $r['document
 eq(McpRead::iso('2026-11-29 10:12:00.123456+01'), '2026-11-29T09:12:00Z', 'times: ISO 8601 in UTC, to the second');
 
 // ---- roles in tools/list, and the limits, through Mcp::process (no database: refused before any handler runs)
-$rKey = random_bytes(SODIUM_CRYPTO_SECRETBOX_KEYBYTES);
-$rCall = function (string $method, array $params, string $role, string $scope = 'read') use ($rKey): array {
+$rCall = function (string $method, array $params, string $role, string $scope = 'read'): array {
     $tok = ['id' => 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'user_id' => 8, 'username' => 'bob', 'role' => $role, 'label' => 'unit', 'prefix' => 'abcdefgh',
         'scope' => $scope, 'expires_at' => '2026-11-29T18:00:00Z', 'write_count' => 0, 'created_at' => '2026-11-29T10:00:00Z'];
     $params['_meta'] = ['io.modelcontextprotocol/protocolVersion' => Mcp::MODERN, 'io.modelcontextprotocol/clientCapabilities' => new stdClass()];
     $h = ['authorization' => 'Bearer pspm_mcp_unit', 'mcp-protocol-version' => Mcp::MODERN, 'mcp-method' => $method] + (isset($params['name']) ? ['mcp-name' => $params['name']] : []);
     [, , $b] = Mcp::process(['method' => 'POST', 'headers' => $h, 'body' => json_encode(['jsonrpc' => '2.0', 'id' => 1, 'method' => $method, 'params' => $params]),
-        'query' => '', 'ip' => '203.0.113.5'], ['auth' => fn() => [$tok, 200, null], 'log' => fn() => null, 'nonce' => fn() => true, 'key' => $rKey]);
+        'query' => '', 'ip' => '203.0.113.5'], ['auth' => fn() => [$tok, 200, null], 'log' => fn() => null]);
     return json_decode($b, true);
 };
 $reads = fn(string $min) => array_keys(array_filter(McpTools::all(), fn($t) => $t['kind'] === 'read' && Auth::ROLES[$t['role']] <= Auth::ROLES[$min]));
 foreach (['viewer', 'operator', 'admin'] as $role) {
     $names = array_column($rCall('tools/list', [], $role)['result']['tools'] ?? [], 'name');
     eq($names, $reads($role), "tools/list for a $role with a read token: exactly the read tools of the role");
+}
+// a token that can write: the read tools without get_security and get_ai_log, whatever its user's role is now
+foreach (['viewer', 'admin'] as $role) {
+    $names = array_column($rCall('tools/list', [], $role, 'write')['result']['tools'] ?? [], 'name');
+    $want = array_keys(array_filter(McpTools::all(), fn($t) => Auth::ROLES[$t['role']] <= Auth::ROLES[$role] && ($t['kind'] === 'read' || $role === 'admin')
+        && !in_array($t['name'], ['get_security', 'get_ai_log'], true)));
+    eq($names, $want, "tools/list for a $role with a write token: no get_security, no get_ai_log" . ($role === 'admin' ? ', the write tools' : ''));
+    foreach (['get_security', 'get_ai_log'] as $name) {
+        $j = $rCall('tools/call', ['name' => $name, 'arguments' => []], $role, 'write');
+        ok(($j['result']['isError'] ?? null) === true && ($j['result']['content'][0]['text'] ?? '') === McpTools::withheldSentence(),
+            "$name with a write token ($role): refused with the sentence, before any handler runs");
+    }
 }
 foreach (['get_settings', 'list_signin_providers', 'list_users', 'list_backups'] as $name) {
     foreach (['viewer', 'operator'] as $role) {

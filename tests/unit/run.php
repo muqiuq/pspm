@@ -480,7 +480,7 @@ ok(str_starts_with((string)Status::firewallProblem(['sets' => [], 'errors' => ['
 require __DIR__ . '/mcp.php';   // the MCP connector
 require __DIR__ . '/model.php';   // merge patch, shapes, unknown keys (the MCP write tools)
 require __DIR__ . '/mcp_read.php';   // the MCP read tools: registry, examples, helpers, roles, SECRET_COLUMNS
-require __DIR__ . '/mcp_write.php';   // the MCP write tools: the fields documented once, the registry, the confirmation summary
+require __DIR__ . '/mcp_write.php';   // the MCP write tools: the fields documented once, the registry, the summary of a write
 require __DIR__ . '/challenge.php';   // the browser challenge: validation, settings, renderer, review, MCP fields, vectors
 
 echo "$n checks, $fails failed\n";

@@ -4,18 +4,22 @@ declare(strict_types=1);
 /**
  * The write tools of the MCP connector (docs/mcp-connector.md §7.2) and the check tools of
  * §7.1, which validate the same way without saving. Each needs what McpTools says of its kind;
- * each write saves to the working copy only. A write tool runs one model function (Model,
- * Signin, Settings: the code behind the UI's editors) twice: prepare as a dry run, which gives
- * the errors or the confirmation summary of §7.3; handler for real, inside the transaction
- * Mcp::confirmAndWrite() opens. A write that is not ok then (the working copy changed between
- * the two rounds) throws McpToolError, so that transaction rolls back and no write is counted.
- * The input schemas come from McpFields, the model's fields documented once.
+ * each write saves to the working copy straight away, and only there. A write tool runs one model
+ * function (Model, Signin, Settings: the code behind the UI's editors) twice, both inside the
+ * transaction Mcp::write() opens: prepare as a dry run, which gives the errors (nothing is saved)
+ * or the summary of what the write saves; handler for real. A write that is not ok then (the
+ * object changed meanwhile) throws McpToolError, so the transaction rolls back and no write is
+ * counted. The summary goes into the answer, so the person sees afterwards what was saved; Changes
+ * marks it, and Ready to apply and install.sh stay the human steps. The input schemas come from
+ * McpFields, the model's fields documented once.
  */
 final class McpWrite
 {
     public const SAVED = 'Saved in the working copy. Nothing changes on the proxy until an admin marks it ready on Changes and runs install.sh.';
     public const NOTHING = 'Nothing to save: the stored configuration already is what this change asks for.';
     public const INVALID = 'Not saved: the change is not valid.';
+    /** The summary in the answers' words (output of every write tool). */
+    private const SUMMARY = 'summary (what was saved, line by line: the OPENS lines first, then the attention lines, the item in install.sh\'s words, the detail indented)';
 
     /** Ids of an object in the summary before it has one (the save draws the real id). */
     private const NEW_ID = ['site' => 'ffffffff-ffff-4fff-bfff-fffffffffff1', 'backend' => 'ffffffff-ffff-4fff-bfff-fffffffffff2',
@@ -66,6 +70,7 @@ final class McpWrite
                 'open_changes' => [['op' => 'add', 'kind' => 'site', 'id' => self::EX_ID, 'name' => 'app.example.test', 'what' => ['lan, cert'],
                     'opens' => ['new site app.example.test, reachable by: lan, cert'], 'attention' => [], 'changed_by' => 'alice (MCP)', 'changed_at' => '2026-11-29T09:12:00Z', 'via_mcp' => true]],
                 'notes' => [], 'message' => self::SAVED],
+            'example_detail' => ['hosts: app.example.test', 'backend: app (203.0.113.10:8080)', 'TLS: letsencrypt, port 80: redirect', 'access: lan, cert', 'route r1: prefix / → proxy'],
             'errors' => self::errors(['exists' => 'Not saved: Site app.example.test exists already. Its id: ….', 'backend' => 'backend: There is no backend ….']),
             'annotations' => ['destructiveHint' => false, 'openWorldHint' => false],
         ],
@@ -88,6 +93,7 @@ final class McpWrite
             'example_call' => ['site' => 'app.example.test', 'expected' => self::EX_AT, 'changes' => ['access' => ['conditions' => ['lan']], 'proxy' => ['read_timeout' => 300]]],
             'example_answer' => self::exSaved('site', ['hosts' => ['app.example.test'], 'access' => ['conditions' => ['lan'], '…' => '…'], 'proxy' => ['read_timeout' => 300, '…' => '…']],
                 ['op' => 'change', 'kind' => 'site', 'name' => 'app.example.test', 'what' => ['access lan,cert → lan', 'proxy'], 'opens' => [], 'attention' => []]),
+            'example_detail' => ['access.conditions: lan, cert → lan', 'proxy.read_timeout: 60 → 300'],
             'errors' => self::errors(['stale' => 'Not saved: ' . Model::STALE['site'], 'missing' => 'Not saved: There is no site ….', 'nothing' => self::NOTHING]),
             'annotations' => ['destructiveHint' => true, 'openWorldHint' => false],
         ],
@@ -111,6 +117,7 @@ final class McpWrite
             'example_call' => ['site' => 'app.example.test', 'expected' => self::EX_AT, 'hosts' => ['www.app.example.test']],
             'example_answer' => self::exSaved('site', ['hosts' => ['app.example.test', 'www.app.example.test'], '…' => '…'],
                 ['op' => 'change', 'kind' => 'site', 'name' => 'app.example.test', 'what' => ['host names'], 'opens' => ['site app.example.test answers new host names: www.app.example.test'], 'attention' => []]),
+            'example_detail' => ['hosts: app.example.test → app.example.test, www.app.example.test'],
             'errors' => self::errors(['stale' => 'Not saved: ' . Model::STALE['site'], 'taken' => 'hosts: Host name already used by another site: ….',
                 'nothing' => self::NOTHING . ' www.app.example.test is already a host name of this site.']),
             'annotations' => ['destructiveHint' => false, 'openWorldHint' => false],
@@ -138,6 +145,7 @@ final class McpWrite
             'example_answer' => self::exSaved('site', ['hosts' => ['app.example.test'], 'routes' => [['id' => 'r1', '…' => '…'], ['id' => 'r2', 'match' => 'prefix', 'paths' => ['/api/'], '…' => '…']], '…' => '…'],
                 ['op' => 'change', 'kind' => 'site', 'name' => 'app.example.test', 'what' => ['routes'], 'opens' => [], 'attention' => ['Traffic of app.example.test, new route /api/, goes to backend api (203.0.113.11:8080)']],
                 ['Route r2 added at the end.']),
+            'example_detail' => ['route added: r2: prefix /api/ (without the prefix) → proxy; access lan; backend api (203.0.113.11:8080)', 'Route r2 added at the end.'],
             'errors' => self::errors(['stale' => 'Not saved: ' . Model::STALE['site'], 'no_route' => 'Not saved: Site app.example.test has no route r9. Leave out the id to add a route.']),
             'annotations' => ['destructiveHint' => true, 'openWorldHint' => false],
         ],
@@ -149,7 +157,7 @@ final class McpWrite
     private static function removeRoute(): array
     {
         return self::write([
-            'name' => 'remove_route', 'title' => 'Remove a route', 'group' => 'write_sites', 'page' => '/sites', 'confirm' => 'Delete',
+            'name' => 'remove_route', 'title' => 'Remove a route', 'group' => 'write_sites', 'page' => '/sites',
             'description' => 'Remove one route of a site. The last route of an enabled site cannot go (disable the site, or delete it). A route that is gone already is reported, not removed twice.',
             'input' => ['type' => 'object', 'required' => ['site', 'expected', 'route'], 'properties' => [
                 'site' => self::ref('site'), 'expected' => self::expected('site'),
@@ -160,6 +168,7 @@ final class McpWrite
             'example_answer' => self::exSaved('site', ['hosts' => ['app.example.test'], 'routes' => [['id' => 'r1', '…' => '…']], '…' => '…'],
                 ['op' => 'change', 'kind' => 'site', 'name' => 'app.example.test', 'what' => ['routes'], 'opens' => [], 'attention' => ['Site app.example.test: route /api/ is removed']],
                 ['Route r2 removed.']),
+            'example_detail' => ['route removed: r2: prefix /api/ → proxy', 'Route r2 removed.'],
             'errors' => self::errors(['stale' => 'Not saved: ' . Model::STALE['site'], 'gone' => 'Not saved: Route r2 of site app.example.test is already gone.',
                 'last' => 'routes: An enabled site needs at least one route.']),
             'annotations' => ['destructiveHint' => true, 'openWorldHint' => false],
@@ -172,13 +181,14 @@ final class McpWrite
     private static function deleteSite(): array
     {
         return self::write([
-            'name' => 'delete_site', 'title' => 'Delete a site', 'group' => 'write_sites', 'page' => '/sites', 'confirm' => 'Delete',
+            'name' => 'delete_site', 'title' => 'Delete a site', 'group' => 'write_sites', 'page' => '/sites',
             'description' => 'Delete a site with its host names and routes from the working copy. The audit log keeps its configuration, so it can be created again; '
                 . 'until Ready to apply, Changes can also put the working copy back to the newest revision. A site that is gone already is reported as already gone.',
             'input' => ['type' => 'object', 'required' => ['site', 'expected'], 'properties' => ['site' => self::ref('site'), 'expected' => self::expected('site')]],
             'output' => 'id, deleted (the configuration that went), link (Changes), open_changes (the removal as list_open_changes lists it), message.',
             'example_call' => ['site' => 'app.example.test', 'expected' => self::EX_AT],
             'example_answer' => self::exDeleted('site', ['hosts' => ['app.example.test'], '…' => '…'], 'app.example.test', 'Site app.example.test is deleted and no longer answers'),
+            'example_detail' => ['hosts: app.example.test', 'backend: app (203.0.113.10:8080)', 'route r1: prefix / → proxy', 'The audit log keeps its configuration, so it can be created again.'],
             'errors' => self::errors(['stale' => 'Not saved: ' . Model::STALE['site'], 'gone' => 'Not saved: Site app.example.test is already gone.']),
             'annotations' => ['destructiveHint' => true, 'openWorldHint' => false],
         ],
@@ -200,6 +210,7 @@ final class McpWrite
             'example_call' => ['name' => 'app', 'protocol' => 'http', 'servers' => [['addr' => '203.0.113.10:8080'], ['addr' => '203.0.113.11:8080', 'backup' => true]]],
             'example_answer' => self::exSaved('backend', ['name' => 'app', 'protocol' => 'http', 'servers' => [['addr' => '203.0.113.10:8080', 'weight' => 1, 'backup' => false, '…' => '…'], '…'], '…' => '…'],
                 ['op' => 'add', 'kind' => 'backend', 'name' => 'app', 'what' => ['203.0.113.10:8080', '203.0.113.11:8080'], 'opens' => [], 'attention' => []]),
+            'example_detail' => ['servers: 203.0.113.10:8080, 203.0.113.11:8080 backup', 'protocol: http'],
             'errors' => self::errors(['exists' => 'Not saved: Backend app exists already. Its id: ….']),
             'annotations' => ['destructiveHint' => false, 'openWorldHint' => false],
         ],
@@ -213,7 +224,7 @@ final class McpWrite
         return self::write([
             'name' => 'update_backend', 'title' => 'Change a backend', 'group' => 'write_backends', 'page' => '/backends',
             'description' => 'Change a backend with a merge patch (RFC 7396) in changes: servers replaces the list as a whole, null removes a key. Read it with get_backend first and '
-                . 'pass its updated_at as expected. The confirmation names the sites whose traffic goes elsewhere when the servers change.',
+                . 'pass its updated_at as expected. Its summary names the sites whose traffic goes elsewhere when the servers change (check_backend shows it before).',
             'input' => ['type' => 'object', 'required' => ['backend', 'expected', 'changes'], 'properties' => [
                 'backend' => self::ref('backend'), 'expected' => self::expected('backend'), 'changes' => self::patch('backend'),
             ]],
@@ -222,6 +233,7 @@ final class McpWrite
             'example_answer' => self::exSaved('backend', ['name' => 'app', 'servers' => [['addr' => '203.0.113.12:8080', '…' => '…']], 'keepalive' => 32, '…' => '…'],
                 ['op' => 'change', 'kind' => 'backend', 'name' => 'app', 'what' => ['servers', 'keepalive'], 'opens' => [],
                     'attention' => ['Traffic of app.example.test goes to 203.0.113.12:8080 instead of 203.0.113.10:8080, 203.0.113.11:8080']]),
+            'example_detail' => ['servers: 203.0.113.10:8080, 203.0.113.11:8080 backup → 203.0.113.12:8080', 'keepalive: 16 → 32'],
             'errors' => self::errors(['stale' => 'Not saved: ' . Model::STALE['backend'], 'missing' => 'Not saved: There is no backend ….',
                 'name' => 'name: A backend with this name exists.', 'nothing' => self::NOTHING]),
             'annotations' => ['destructiveHint' => true, 'openWorldHint' => false],
@@ -234,12 +246,13 @@ final class McpWrite
     private static function deleteBackend(): array
     {
         return self::write([
-            'name' => 'delete_backend', 'title' => 'Delete a backend', 'group' => 'write_backends', 'page' => '/backends', 'confirm' => 'Delete',
+            'name' => 'delete_backend', 'title' => 'Delete a backend', 'group' => 'write_backends', 'page' => '/backends',
             'description' => 'Delete a backend no site or route uses (otherwise refused with the list, as in the UI). The audit log keeps its configuration.',
             'input' => ['type' => 'object', 'required' => ['backend', 'expected'], 'properties' => ['backend' => self::ref('backend'), 'expected' => self::expected('backend')]],
             'output' => 'id, deleted (the configuration that went), link (Changes), open_changes, message.',
             'example_call' => ['backend' => 'app', 'expected' => self::EX_AT],
             'example_answer' => self::exDeleted('backend', ['name' => 'app', 'servers' => [['addr' => '203.0.113.10:8080', '…' => '…']], '…' => '…'], 'app', 'Backend app is deleted'),
+            'example_detail' => ['servers: 203.0.113.10:8080', 'The audit log keeps its configuration, so it can be created again.'],
             'errors' => self::errors(['stale' => 'Not saved: ' . Model::STALE['backend'], 'used' => 'Not saved: Still used by: app.example.test',
                 'gone' => 'Not saved: Backend app is already gone.']),
             'annotations' => ['destructiveHint' => true, 'openWorldHint' => false],
@@ -265,6 +278,9 @@ final class McpWrite
                 'client_secret_set' => false, '…' => '…'], ['op' => 'add', 'kind' => 'signin_provider', 'name' => 'Staff', 'what' => ['auth.example.test'],
                 'opens' => ['new sign-in provider Staff: tenant 0000aaaa-11bb-22cc-33dd-444444eeeeee, client 0000aaaa-11bb-22cc-33dd-555555ffffff'], 'attention' => []],
                 ['The provider has no client secret yet: enter it on Sign-in in PSPM. Ready to apply waits until then.']),
+            'example_detail' => ['tenant: 0000aaaa-11bb-22cc-33dd-444444eeeeee, client: 0000aaaa-11bb-22cc-33dd-555555ffffff',
+                'sign-in host: auth.example.test, cookie domain: example.test, port: 4181', 'e-mail domains: example.test', 'session: 24 h, checked again every 60 min',
+                'The provider has no client secret yet: enter it on Sign-in in PSPM. Ready to apply waits until then.'],
             'errors' => self::errors(['secret' => Signin::NO_SECRET_INPUT, 'admin_host' => 'signin_host: ' . Signin::ADMIN_HOST_MCP,
                 'exists' => 'Not saved: Provider Staff exists already. Its id: ….']),
             'annotations' => ['destructiveHint' => false, 'openWorldHint' => false],
@@ -287,6 +303,7 @@ final class McpWrite
             'example_call' => ['provider' => 'Staff', 'expected' => self::EX_AT, 'changes' => ['session_hours' => 12]],
             'example_answer' => self::exSaved('signin_provider', ['name' => 'Staff', 'session_hours' => 12, 'client_secret_set' => true, '…' => '…'],
                 ['op' => 'change', 'kind' => 'signin_provider', 'name' => 'Staff', 'what' => [], 'opens' => [], 'attention' => []]),
+            'example_detail' => ['session_hours: 24 → 12'],
             'errors' => self::errors(['stale' => 'Not saved: ' . Model::STALE['signin_provider'], 'secret' => Signin::NO_SECRET_INPUT,
                 'admin_host' => 'signin_host: ' . Signin::ADMIN_HOST_MCP, 'nothing' => self::NOTHING]),
             'annotations' => ['destructiveHint' => true, 'openWorldHint' => false],
@@ -299,13 +316,15 @@ final class McpWrite
     private static function deleteProvider(): array
     {
         return self::write([
-            'name' => 'delete_signin_provider', 'title' => 'Delete a sign-in provider', 'group' => 'write_signin', 'page' => '/signin', 'confirm' => 'Delete',
+            'name' => 'delete_signin_provider', 'title' => 'Delete a sign-in provider', 'group' => 'write_signin', 'page' => '/signin',
             'description' => 'Delete a sign-in provider no site signs in with (otherwise refused with the list). The audit log keeps its configuration, never a secret.',
             'input' => ['type' => 'object', 'required' => ['provider', 'expected'], 'properties' => [
                 'provider' => self::ref('signin_provider'), 'expected' => self::expected('signin_provider')]],
             'output' => 'id, deleted (the configuration that went), link (Changes), open_changes, message.',
             'example_call' => ['provider' => 'Staff', 'expected' => self::EX_AT],
             'example_answer' => self::exDeleted('signin_provider', ['name' => 'Staff', 'signin_host' => 'auth.example.test', '…' => '…'], 'Staff', 'Sign-in provider Staff is deleted'),
+            'example_detail' => ['sign-in host: auth.example.test', 'tenant: 0000aaaa-11bb-22cc-33dd-444444eeeeee, client: 0000aaaa-11bb-22cc-33dd-555555ffffff',
+                'The audit log keeps its configuration, so it can be created again.'],
             'errors' => self::errors(['stale' => 'Not saved: ' . Model::STALE['signin_provider'], 'used' => 'Not saved: Still used by: app.example.test',
                 'gone' => 'Not saved: Provider Staff is already gone.']),
             'annotations' => ['destructiveHint' => true, 'openWorldHint' => false],
@@ -336,6 +355,7 @@ final class McpWrite
                     ['op' => 'change', 'kind' => 'setting', 'id' => null, 'name' => 'hsts', 'what' => [], 'opens' => [], 'attention' => [], 'changed_by' => 'alice (MCP)',
                         'changed_at' => '2026-11-29T09:14:31Z', 'via_mcp' => true]],
                 'notes' => [], 'message' => self::SAVED],
+            'example_detail' => ['acme_email: admin@example.test → ops@example.test', 'hsts.max_age: 31536000 → 63072000'],
             'errors' => self::errors(['stale' => 'Not saved: ' . Model::STALE['setting'],
                 'not_writable' => 'The arguments are not valid. - Unknown field: changes.admin_host. Allowed: ' . implode(', ', Settings::MCP_WRITABLE) . '.', 'nothing' => self::NOTHING]),
             'annotations' => ['destructiveHint' => true, 'openWorldHint' => false],
@@ -436,24 +456,28 @@ final class McpWrite
         }
     }
 
-    // ---------------------------------------------------------------- the two rounds
+    // ---------------------------------------------------------------- the dry run and the save
 
     /**
      * A write tool from its definition and three functions: $run(args, dryRun, audit) is the
-     * model function (→ Model::outcome()), $title(args, outcome) the confirmation's title,
-     * $answer(args, outcome) what the client gets after the save.
+     * model function (→ Model::outcome()), $title(args, outcome) the write in words (the summary's
+     * item when Review::compare() has none), $answer(args, outcome) what the client gets after the
+     * save; Mcp adds the summary to it. The definition's example_detail are the detail lines of the
+     * example answer's summary.
      */
     private static function write(array $t, Closure $run, Closure $title, Closure $answer): array
     {
         $name = $t['name'];
-        $confirm = $t['confirm'] ?? 'Save this change';
-        unset($t['confirm']);
+        if (!str_ends_with($t['output'], ', message.')) throw new LogicException("MCP tool $name: the output ends with message");
+        $t['output'] = substr($t['output'], 0, -strlen('message.')) . self::SUMMARY . ', message.';
+        $t['example_answer'] = self::exSummary($t['example_answer'], $t['example_detail'] ?? []);
+        unset($t['example_detail']);
         return $t + [
             'kind' => 'write', 'role' => 'admin',
-            'prepare' => function (array $a, McpContext $ctx) use ($run, $title, $confirm): array {
+            'prepare' => function (array $a, McpContext $ctx) use ($run, $title): array {
                 $r = self::settled($run($a, true, []));
                 [$old, $new] = self::docs($r);
-                return ['summary' => self::summary($title($a, $r), $r, $old, $new), 'confirm' => $confirm];
+                return ['summary' => self::summary($title($a, $r), $r, $old, $new)];
             },
             'handler' => function (array $a, McpContext $ctx) use ($run, $answer, $name): array {
                 // Audit::as() adds the same details to every audit entry of this call; the model takes them too
@@ -470,7 +494,7 @@ final class McpWrite
             'kind' => 'read',
             'output' => 'valid (true when it would save), errors (field → sentence, as the editor shows them), error (one sentence: stale, exists, unknown field, …), '
                 . 'id (of an existing object), normalised (the object as it would be saved, defaults and adjusted values included), changes (the items list_open_changes would list, '
-                . 'with OPENS and attention lines, and line in install.sh\'s words), detail (the lines the confirmation of the write would show), notes.',
+                . 'with OPENS and attention lines, and line in install.sh\'s words), detail (the detail lines of the summary the write would answer with), notes.',
             'errors' => ['missing' => 'There is no … .', 'shape' => 'The arguments are not valid. (unknown fields, wrong types)'],
             'annotations' => ['openWorldHint' => false],
             'handler' => function (array $a, McpContext $ctx) use ($run): array {
@@ -576,7 +600,7 @@ final class McpWrite
         return array_values(array_filter($items, fn($i) => $i['kind'] === $r['kind'] && $i['id'] === $r['id'] || $nb !== null && $i['kind'] === 'backend' && $i['id'] === $nb));
     }
 
-    // ---------------------------------------------------------------- the confirmation (§7.3)
+    // ---------------------------------------------------------------- the summary of a write
 
     /** The working copy without and with the outcome: [old, new]. A new object gets a NEW_ID; create_site's new backend comes along. */
     private static function docs(array $r): array
@@ -594,17 +618,18 @@ final class McpWrite
     }
 
     /**
-     * The confirmation summary of an outcome (Model::outcome(), ok) between two documents: the
-     * OPENS lines of Review::compare() first, then its attention lines, the items in install.sh's
-     * words, the detail. Built from validated fields only: the outcome is what the validators
-     * returned, never the arguments.
+     * The summary of an outcome (Model::outcome(), ok) between two documents, what the write
+     * saves: the OPENS lines of Review::compare() first, then its attention lines, the items in
+     * install.sh's words ($title when there is none), the detail. Built from validated fields only:
+     * the outcome is what the validators returned, never the arguments. Mcp::summaryLines() makes
+     * the answer's lines of it.
      */
     public static function summary(string $title, array $r, array $old, array $new): array
     {
         $items = self::items($old, $new);
-        // the form shows at most 60 lines of each (Mcp::prepare()): the person sees that there are more
+        // the answer shows at most 60 lines of each (Mcp::summaryLines()): the person sees that there are more
         $cap = fn(array $l) => count($l) > 59 ? [...array_slice($l, 0, 58), '… and ' . (count($l) - 58) . ' more: check_site, check_backend or Changes list them all'] : $l;
-        return ['title' => $title, 'opens' => $cap(array_merge([], ...array_column($items, 'opens'))), 'attention' => $cap(array_merge([], ...array_column($items, 'attention'))),
+        return ['opens' => $cap(array_merge([], ...array_column($items, 'opens'))), 'attention' => $cap(array_merge([], ...array_column($items, 'attention'))),
             'item' => $items ? implode('; ', array_map([Review::class, 'line'], $items)) : $title, 'detail' => $cap(self::detail($r, $old, $new))];
     }
 
@@ -835,6 +860,16 @@ final class McpWrite
         $id = ['site' => self::EX_ID, 'backend' => self::EX_BACKEND_ID, 'signin_provider' => self::EX_PROVIDER_ID][$kind];
         return ['id' => $id, 'deleted' => $obj, 'link' => '/changes', 'open_changes' => [['op' => 'remove', 'kind' => $kind, 'id' => $id, 'name' => $name, 'what' => [],
             'opens' => [], 'attention' => [$attention], 'changed_by' => 'alice (MCP)', 'changed_at' => '2026-11-29T09:14:31Z', 'via_mcp' => true]], 'message' => self::SAVED];
+    }
+
+    /** An example answer with its summary, made from its open_changes and $detail the way Mcp::summaryLines() makes it, before message. */
+    private static function exSummary(array $answer, array $detail): array
+    {
+        $items = $answer['open_changes'] ?? [];
+        $lines = Mcp::summaryLines(['opens' => array_merge([], ...array_column($items, 'opens')), 'attention' => array_merge([], ...array_column($items, 'attention')),
+            'item' => implode('; ', array_map([Review::class, 'line'], $items)), 'detail' => $detail]);
+        $msg = array_key_exists('message', $answer) ? ['message' => $answer['message']] : [];
+        return array_diff_key($answer, $msg) + ['summary' => $lines] + $msg;
     }
 
     private static function exChecked(string $kind, array $obj, array $item, array $detail): array

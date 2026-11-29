@@ -189,4 +189,88 @@ d=$(bash -c '. /opt/pspm/installer/common.sh; nginx_duplicate_names "$1"' _ "$du
 [[ $d == '"cert.pspm.test" on 0.0.0.0:80'* ]] && ok "duplicate host names are detected: $d" || bad "duplicate host names: '$d'"
 rm -rf "$dupdir"
 pp adminhost '' >/dev/null && /opt/pspm/install.sh apply --yes >/dev/null 2>&1
+# ---- MCP connector through nginx, php-fpm and install.sh (docs/mcp-connector.md §13 "Box"): tests/box-mcp.php is
+# the client, on the SSH-tunnel listener, by IP and on the admin host name; every write one tools/call that saves straight away
+mp() {   # one step of tests/box-mcp.php as pspm; its FAIL lines count here
+    local o rc; o=$(runuser -u pspm -- php /src/tests/box-mcp.php "$@" 2>&1); rc=$?
+    [[ -n $o ]] && printf '%s\n' "$o"
+    FAILS=$((${FAILS:-0} + $(grep -c '^FAIL' <<<"$o")))
+    (( rc == 0 )) || grep -q '^FAIL' <<<"$o" || bad "box-mcp.php $1: exit $rc"
+}
+# install.sh apply after an MCP step; the review's OPENS lines must be list_open_changes' (stage ready) and the write summaries'
+mapply() {
+    local out=/root/apply-mcp-$1.out rc t=/var/lib/pspm/tmp
+    /opt/pspm/install.sh apply --yes >"$out" 2>&1; rc=$?
+    [[ $rc == 0 ]] && ok "mcp $1: install.sh apply: exit 0" || bad "mcp $1: install.sh apply: exit $rc ($(grep -m1 -E '✗|Result' "$out"))"
+    grep -E '^ *OPENS' "$out" | sed 's/^ *//' >"$out.opens"
+    cmp -s "$out.opens" $t/box-mcp-opens.txt && ok "mcp $1: the review's OPENS lines are list_open_changes' ($(wc -l <"$out.opens") lines)" \
+        || bad "mcp $1: OPENS: install.sh $(paste -sd'|' "$out.opens") / list_open_changes $(paste -sd'|' $t/box-mcp-opens.txt)"
+    sort "$out.opens" | cmp -s - <(sort -u $t/box-mcp-summary-opens.txt 2>/dev/null) && ok "mcp $1: … and those of the write answers' summaries" \
+        || bad "mcp $1: OPENS in the summaries: $(paste -sd'|' $t/box-mcp-summary-opens.txt 2>/dev/null)"
+    rm -f $t/box-mcp-summary-opens.txt
+}
+# a request to a site from an address: host, LAN address or 127.0.0.1, path; prints the status and the body
+web() { curl -sk -m 10 -w '\n%{http_code}' --resolve "$1:443:$2" "https://$1$3"; }
+mcert() {   # a fake Let's Encrypt certificate: its name, its host names
+    local d=/etc/letsencrypt/live/$1; shift
+    [[ -f $d/cert.pem ]] && return
+    mkdir -p "$d"
+    openssl req -x509 -newkey rsa:2048 -nodes -subj "/CN=$1" -addext "subjectAltName=$(printf 'DNS:%s,' "$@" | sed 's/,$//')" -days 30 -keyout "$d/privkey.pem" -out "$d/cert.pem" 2>/dev/null
+    cp "$d/cert.pem" "$d/fullchain.pem"
+}
+mcert pspm-mcp-pspm-test mcp.pspm.test www.mcp.pspm.test
+mcert pspm-admin admin.pspm.test
+install -o pspm -m 0644 /etc/pspm/tls/ip.crt /var/lib/pspm/tmp/box-mcp-ip.crt
+install -o pspm -m 0644 /etc/letsencrypt/live/pspm-admin/cert.pem /var/lib/pspm/tmp/box-mcp-admin.crt
+php -S 127.0.0.1:8098 /src/tests/box-backend.php >/dev/null 2>&1 & mcppid=$!
+mp setup
+mp byip "$lanip"
+pp adminhost admin.pspm.test >/dev/null && /opt/pspm/install.sh apply --yes >/root/apply-mcp-admin.out 2>&1; rc=$?
+[[ $rc == 0 ]] && ok "mcp: admin host name admin.pspm.test applied" || bad "mcp: admin host name apply: exit $rc"
+mp protocol "$lanip"
+# create_site (on the admin host name), Ready to apply, install.sh
+mp create "$lanip"
+mapply create
+grep -q '^  + site mcp.pspm.test (lan)$' /root/apply-mcp-create.out && grep -q '^  + backend mcp-e2e' /root/apply-mcp-create.out \
+    && ok "mcp create: the review lists + site mcp.pspm.test (lan) and + backend mcp-e2e" || bad "mcp create: review: $(grep -E '^  [+~-] ' /root/apply-mcp-create.out)"
+mp applied
+r=$(web mcp.pspm.test "$lanip" /echo)
+jq -e '.host == "mcp.pspm.test" and .proto == "https"' <<<"$(head -n1 <<<"$r")" >/dev/null && [[ ${r##*$'\n'} == 200 ]] \
+    && ok "mcp create: the site answers from the LAN through nginx and its backend" || bad "mcp create: the site from the LAN: $r"
+c=$(web mcp.pspm.test 127.0.0.1 /echo | tail -n1); [[ $c == 403 ]] && ok "mcp create: its policy lan refuses 127.0.0.1: $c" || bad "mcp create: from 127.0.0.1: $c"
+# add_site_hosts and a public route
+r=$(web www.mcp.pspm.test "$lanip" /echo); [[ $r != *'"host":"www.mcp.pspm.test"'* ]] && ok "mcp widen: before, www.mcp.pspm.test is not the site (${r##*$'\n'})" || bad "mcp widen: www before: $r"
+c=$(web mcp.pspm.test 127.0.0.1 /open/echo | tail -n1); [[ $c == 403 ]] && ok "mcp widen: before, /open/ refuses 127.0.0.1: $c" || bad "mcp widen: /open/ before: $c"
+mp widen
+mapply widen
+grep -q '^  OPENS: site mcp.pspm.test answers new host names: www.mcp.pspm.test$' /root/apply-mcp-widen.out && grep -q '^  OPENS: site mcp.pspm.test: route /open/ is public$' /root/apply-mcp-widen.out \
+    && ok "mcp widen: the review: OPENS answers new host names www.mcp.pspm.test, OPENS route /open/ is public" || bad "mcp widen: review: $(grep -E '^  (OPENS|[+~-] )' /root/apply-mcp-widen.out)"
+mp applied
+r=$(web www.mcp.pspm.test "$lanip" /echo)
+jq -e '.host == "www.mcp.pspm.test"' <<<"$(head -n1 <<<"$r")" >/dev/null && ok "mcp widen: the new host name answers (its certificate covers it)" || bad "mcp widen: www after: $r"
+r=$(web mcp.pspm.test 127.0.0.1 /open/echo)
+jq -e '.host == "mcp.pspm.test" and .xff == "127.0.0.1"' <<<"$(head -n1 <<<"$r")" >/dev/null && ok "mcp widen: the public route answers 127.0.0.1 without the site's policy" || bad "mcp widen: /open/ after: $r"
+c=$(web mcp.pspm.test 127.0.0.1 /echo | tail -n1); [[ $c == 403 ]] && ok "mcp widen: the rest of the site still refuses 127.0.0.1: $c" || bad "mcp widen: / after: $c"
+# delete_site
+mp delete
+mapply delete
+grep -q '^  - site mcp.pspm.test$' /root/apply-mcp-delete.out && grep -q '^  - backend mcp-e2e$' /root/apply-mcp-delete.out \
+    && ok "mcp delete: the review lists - site mcp.pspm.test and - backend mcp-e2e" || bad "mcp delete: review: $(grep -E '^  (OPENS|[+~-] )' /root/apply-mcp-delete.out)"
+mp applied gone
+for h in mcp.pspm.test www.mcp.pspm.test; do
+    r=$(web $h "$lanip" /echo); [[ $r != *'"host":'* ]] && ok "mcp delete: $h no longer answers as the site (${r##*$'\n'})" || bad "mcp delete: $h after: $r"
+done
+# the tokens never reach a log
+tw=$(jq -r '.write // empty' /var/lib/pspm/tmp/box-mcp.json 2>/dev/null); tv=$(jq -r '.read // empty' /var/lib/pspm/tmp/box-mcp.json 2>/dev/null)
+if [[ -n $tw && -n $tv ]]; then   # the random part of each token, and anything shaped like a token
+    logs=(/var/log/pspm /var/log/nginx /var/log/php8.4-fpm.log); tre='pspm_mcp_[A-Za-z0-9_-]{43}'
+    hits=$({ grep -rlF -e "${tw#pspm_mcp_}" -e "${tv#pspm_mcp_}" "${logs[@]}"; grep -rlE "$tre" "${logs[@]}"; } 2>/dev/null | sort -u)
+    [[ -z $hits ]] && ok "mcp: no token in /var/log/pspm, the nginx logs or the php-fpm log" || bad "mcp: a token in $hits"
+    n=$(journalctl --no-pager -q -u nginx -u php8.4-fpm -u 'pspm-*' 2>/dev/null | grep -F -e "${tw#pspm_mcp_}" -e "${tv#pspm_mcp_}" | wc -l)
+    n2=$(journalctl --no-pager -q -u nginx -u php8.4-fpm -u 'pspm-*' 2>/dev/null | grep -cE "$tre")
+    [[ $n == 0 && $n2 == 0 ]] && ok "mcp: no token in the journal of nginx, php-fpm and PSPM's units" || bad "mcp: a token in the journal ($n, $n2 lines)"
+else bad "mcp: the tokens to look for are missing"; fi
+mp teardown
+kill "$mcppid" 2>/dev/null
+pp adminhost '' >/dev/null && /opt/pspm/install.sh apply --yes >/dev/null 2>&1
 echo "${FAILS:-0} failures"

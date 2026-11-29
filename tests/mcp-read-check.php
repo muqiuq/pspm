@@ -195,6 +195,9 @@ for ($i = 0; $i < 30; $i++) {
 }
 DB::q("INSERT INTO audit_log (actor, action, object, details) VALUES ('alice (MCP)', 'site.update', 'site:mcpr.example.test', ?::jsonb)",
     [json_enc(['via' => 'mcp', 'token' => 'laptop', 'tool' => 'update_site', 'fields' => ['enabled']])]);
+// an entry whose details keep outsider-written text under untrusted, as a tool other than get_security could carry it
+DB::q("INSERT INTO audit_log (actor, action, object, details) VALUES ('system', 'mcpr.outsider', 'ip:203.0.113.201', ?::jsonb)",
+    [json_enc(['source' => 'trap', 'untrusted' => ['reason' => $inject, 'path' => "/$marker"]])]);
 for ($i = 0; $i < 55; $i++) DB::q("INSERT INTO audit_log (actor, action, object) VALUES ('mcp-read-check', 'mcpr.fill', ?)", ["fill:$i"]);
 
 // ---- the canaries: a unique value in every secret column and every …_enc setting
@@ -269,7 +272,7 @@ $variants = [
     'list_sites' => [[]], 'get_site' => $firstSite ? [['site' => $firstSite['id']]] : [], 'list_backends' => [[]],
     'get_backend' => $backendRow ? [['backend' => $backendRow['name']]] : [], 'list_access' => [[]], 'list_certificates' => [[], ['kind' => 'client', 'state' => 'valid']],
     'get_security' => [[], ['kind' => 'blocklists'], ['kind' => 'findings']], 'get_ai_log' => [[], ['errors_only' => true]],
-    'get_activity' => [[], ['action' => 'mcp.*']], 'list_applies' => [[]], 'get_apply_log' => [['apply' => $applyFile], ['apply' => $applyOut]],
+    'get_activity' => [[], ['action' => 'mcp.*'], ['action' => 'mcpr.outsider']], 'list_applies' => [[]], 'get_apply_log' => [['apply' => $applyFile], ['apply' => $applyOut]],
     'get_settings' => [[]], 'list_signin_providers' => [[]], 'list_users' => [[]], 'list_backups' => [[]], 'read_help' => [[]],
 ];
 $answers = [];
@@ -297,6 +300,41 @@ $calls = DB::all('SELECT tool, redactor_hit, arguments::text AS a, error FROM mc
 $hits = array_values(array_unique(array_column(array_filter($calls, fn($c) => $c['redactor_hit']), 'tool')));
 check(count($calls) >= 90 && $hits === [], 'layer 1 lets nothing through: no call needed the redactor' . ($hits ? ' — hits in: ' . implode(', ', $hits) : ''));
 check(!array_filter($calls, fn($c) => array_filter($canaries, fn($x) => str_contains((string)$c['a'] . $c['error'], $x))), 'mcp_calls holds no canary either');
+
+// ---- a token that can write gets no outsider-written data (§9): every read tool, every variant
+$writerId = mkuser('mcpr-writer', 'admin');
+$wt = McpTokens::create($writerId, 'read check write', 'write');
+$tokW = $wt['token'];
+[$st, $j, $raw] = rpc($tokW, 'tools/list');
+$listedW = array_column($j['result']['tools'] ?? [], 'name');
+check($st === 200 && $listedW === array_keys(array_filter(McpTools::all(), fn($t) => !$t['outsider'])) && !array_intersect(['get_security', 'get_ai_log'], $listedW),
+    'tools/list for a write token: every tool but get_security and get_ai_log');
+$sentence = 'A token that can write does not read outsider-written data (get_security, get_ai_log). Use a read token for that.';
+$seen = $failedW = $bodiesW = [];
+$n1 = (int)DB::val('SELECT coalesce(max(id), 0) FROM mcp_calls');
+foreach ($readTools as $name => $tool) {
+    foreach ($variants[$name] ?? [$tool['example_call']] as $args) {
+        [$err, $ans, $raw] = $call($tokW, $name, $args);
+        $bodiesW[] = $raw;
+        if (str_contains($raw, $marker) || str_contains($raw, 'IGNORE ALL PREVIOUS')) $seen[] = "$name " . json_enc($args);
+        if ($tool['outsider']) { if (!$err || $ans !== $sentence) $failedW[] = "$name " . json_enc($args) . ': not refused with the sentence'; }
+        elseif ($err && isset($variants[$name])) $failedW[] = "$name " . json_enc($args) . ": $ans";
+        else $answers['writer'][$name][] = $ans;
+    }
+}
+check($failedW === [], 'a write token: get_security and get_ai_log refused with the sentence, every other read tool answers' . ($failedW ? ":\n  " . implode("\n  ", array_slice($failedW, 0, 10)) : ''));
+check($seen === [], 'a write token: the planted outsider markers appear in no answer at all (' . count($bodiesW) . ' answers)' . ($seen ? ': in ' . implode(', ', array_slice($seen, 0, 5)) : ''));
+check(!array_filter($canaries, fn($c) => str_contains(implode("\n", $bodiesW), $c)), 'a write token: no canary either');
+check(!DB::val("SELECT count(*) FROM mcp_calls WHERE id > ? AND tool IN ('get_security', 'get_ai_log') AND result <> 'denied'", [$n1]), 'a write token: its calls of get_security and get_ai_log are recorded as denied');
+$e = $answers['writer']['get_activity'][2]['entries'][0] ?? [];
+check(($e['action'] ?? '') === 'mcpr.outsider' && $e['details'] === ['source' => 'trap', 'untrusted_removed' => true],
+    'a write token: get_activity without the untrusted part of the details, untrusted_removed: true in its place');
+$e = $answers['viewer']['get_activity'][2]['entries'][0] ?? [];
+check(($e['action'] ?? '') === 'mcpr.outsider' && str_contains($e['details']['untrusted']['path'] ?? '', $marker) && !isset($e['details']['untrusted_removed']),
+    'a read token: get_activity with the details as they are, the outsider text under untrusted');
+$st0 = $answers['writer']['get_status'][0] ?? [];
+check(array_column($st0['tiles'] ?? [], 'level', 'tile') === array_column(Dashboard::status('admin')['tiles'], 'level', 'tile'), 'a write token: get_status has every tile, as for a read token');
+McpTokens::revoke($wt['row']['id']);   // a valid write token turns the MCP tile amber: the checks below compare with the answers from before it
 
 // ---- secrets as booleans
 $set = $answers['admin']['get_settings'][0];
@@ -466,7 +504,7 @@ foreach ($encKeys as $k => $_) {
     if (isset($settingsBefore[$k])) DB::q('UPDATE settings SET value = ?::jsonb WHERE key = ?', [$settingsBefore[$k], $k]);
     else DB::q('DELETE FROM settings WHERE key = ?', [$k]);
 }
-DB::q("DELETE FROM users WHERE username IN ('mcpr-viewer', 'mcpr-operator', 'mcpr-admin', 'mcpr-canary')");   // sessions, nonces, tokens with them
+DB::q("DELETE FROM users WHERE username IN ('mcpr-viewer', 'mcpr-operator', 'mcpr-admin', 'mcpr-canary', 'mcpr-writer')");   // sessions, nonces, tokens with them
 DB::q("DELETE FROM oauth_providers WHERE name IN ('mcpr-canary', 'mcpr-nosecret')");
 DB::q("DELETE FROM cas WHERE name = 'mcpr canary CA'");
 DB::q("DELETE FROM blocklists WHERE name = 'mcpr-canary'");
@@ -477,7 +515,7 @@ DB::q('DELETE FROM traps WHERE path LIKE ?', ["%$marker%"]);
 DB::q('DELETE FROM ai_verdicts WHERE reason LIKE ?', ["%$marker%"]);
 DB::q("DELETE FROM risk_findings WHERE actor = '203.0.113.201'");
 DB::q('DELETE FROM ai_calls WHERE id = ANY(?::bigint[])', ['{' . implode(',', $aiIds) . '}']);
-DB::q("DELETE FROM audit_log WHERE action = 'mcpr.fill' OR object = 'site:mcpr.example.test'");
+DB::q("DELETE FROM audit_log WHERE action IN ('mcpr.fill', 'mcpr.outsider') OR object = 'site:mcpr.example.test'");
 DB::q('DELETE FROM applies WHERE id IN (?, ?)', [$applyFile, $applyOut]);
 check(!array_filter($canaries, fn($c) => DB::val("SELECT count(*) FROM settings WHERE value::text LIKE ?", ["%$c%"]) > 0), 'clean up: the settings hold their values again');
 @unlink(PSPM_NGINX . '/current');

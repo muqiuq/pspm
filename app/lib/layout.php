@@ -175,7 +175,7 @@ function mcp_calls(?int $userId, ?int $before = null, int $limit = 100): array
 /** The calls as a table (MCP connector → Calls, Activity). $older: the link to the next page, or ''. */
 function mcp_calls_table(array $rows, bool $everyone, string $older = ''): string
 {
-    $lv = ['ok' => 'green', 'error' => 'amber', 'denied' => 'red', 'asked' => 'info', 'declined' => 'grey'];
+    $lv = ['ok' => 'green', 'error' => 'amber', 'denied' => 'red'];
     $o = '<div class="table-responsive"><table class="table table-sm small align-middle"><thead><tr><th>When</th>' . ($everyone ? '<th>User</th>' : '')
         . '<th>Token</th><th>Tool</th><th>Result</th><th>Duration</th><th>Client</th><th>Address</th></tr></thead><tbody>';
     foreach ($rows as $r) {
