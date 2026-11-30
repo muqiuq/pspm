@@ -20,6 +20,19 @@ local function enc(v)
 end
 
 local args = ngx.req.get_uri_args()
-local out = args.status and { loaded = pspm.status() } or { synced = pspm.load_all() }
+local out
+if args.lock or args.unlock then
+    -- the challenge lock from PHP: a watch verdict locks, an admin unlocks (docs/security-hardening.md §1.3)
+    local key = args.lock or args.unlock
+    if type(key) ~= "string" or not (key:match("^%d+%.%d+%.%d+%.%d+$") or key:match("^[%x:]+::/64$")) then
+        ngx.status = 400
+        ngx.header["Content-Type"] = "application/json"
+        ngx.say('{"error":"not a client key"}')
+        return
+    end
+    if args.lock then pspm.lock(key, type(args.hours) == "string" and args.hours or nil) else pspm.unlock(key) end
+    out = { key = key, locked = args.lock and true or false, locks = pspm.locks() }
+elseif args.status then out = { loaded = pspm.status() }
+else out = { synced = pspm.load_all() } end
 ngx.header["Content-Type"] = "application/json"
 ngx.say(enc(out))

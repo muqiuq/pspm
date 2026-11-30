@@ -4,3 +4,10 @@ Changes:
   ~ backend app: servers
   ~ backend secure: tls_verify, tls_name, custom_ca
   ~ backend legacy: protocol
+ALSO: Traffic of app.example.test, route /device/, goes to backend secure ([2001:db8::20]:443) instead of backend legacy (203.0.113.30:80)
+ALSO: Site app.example.test: route /old/ redirects to https://www.example.test/new/, which is not a site of this proxy
+ALSO: Site shop.example.test sends the header X-Env: prod to the backend
+ALSO: Site shop.example.test sends Host: shop.internal.test to the backend
+ALSO: Backend secure verifies its servers against the system CAs instead of a custom CA
+ALSO: Backend secure expects the TLS name secure.internal.test instead of other.internal.test
+ALSO: Backend legacy talks to its servers in plain http instead of https

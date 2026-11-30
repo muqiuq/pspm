@@ -48,4 +48,7 @@ An access link opens **one site** for the address it is opened from.
 
 - 30 failed sign-ins within an hour ban an address for 24 hours (*Settings*).
 - Blocks on *Access* apply in nginx and, unless marked *nginx only*, in the firewall on every port.
+- A block has two phases: the firewall drops the address for a share of the block (*Settings → Blocking and trust*, half by default; tick *firewall for the whole time* for all of it), nginx refuses it for the whole block. What the address still sends in the nginx phase is counted and shown; exploit-shaped requests there bring the firewall back and step the block up.
+- Automatic blocks escalate: 1 day, then 7 days, then 90 days (two or more blocks in 180 days).
+- *Security → Addresses* shows the figures (blocks by phase and per day, re-offence after a block, persistent addresses, repeat offenders, removals by admins) and the record of any address or network: trust, blocks and history, AI verdicts, findings, activity, refused paths, failed sign-ins.
 - Private, loopback and link-local addresses are never banned or blocked.

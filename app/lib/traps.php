@@ -10,19 +10,39 @@ final class Traps
 {
     public const MAX_ACTIVE = 300;         // only the 300 best are active (docs/security-ai-improvements.md §1)
     public const SWAP_MARGIN = 1.2;        // a waiting trap replaces an active one only with a 20 % higher score
-    public const BREAKER_PER_HOUR = 200;
     public const MIN_PREFIX = 5;
-    public const TRACKS = ['fast' => ['votes' => 1, 'attackers' => 2, 'shadow_secs' => 3600],
+    /** Promotion (docs/security-hardening.md §4.3): votes, known-bad attackers, time in shadow. */
+    public const TRACKS = ['fast' => ['votes' => 1, 'attackers' => 3, 'shadow_secs' => 2 * 3600],
                            'standard' => ['votes' => 3, 'attackers' => 5, 'shadow_secs' => 12 * 3600]];
+    public const VETOES_REJECT = 3;   // ordinary-visitor vetoes before a trap is rejected (§4.2)
+
+    /**
+     * Paths browsers and crawlers request on their own, or that belong to the server: never traps
+     * (docs/security-hardening.md §4.1). A prefix that covers one of them is refused as well.
+     */
+    public const NEVER_EXACT = ['/', '/index.html', '/favicon.ico', '/robots.txt', '/ads.txt', '/app-ads.txt', '/humans.txt', '/security.txt',
+        '/browserconfig.xml', '/manifest.json', '/site.webmanifest', '/manifest.webmanifest', '/sw.js', '/service-worker.js', '/opensearch.xml',
+        '/crossdomain.xml', '/apple-app-site-association'];
+    public const NEVER_PREFIX = ['/.pspm/', '/.well-known/', '/apple-touch-icon', '/favicon', '/sitemap'];
 
     public static function enabled(): bool { return (bool)(Settings::get('traps', [])['enabled'] ?? true); }
+
+    /** Is this path, or what a prefix would cover, one browsers and crawlers request on their own? */
+    public static function neverTrap(string $kind, string $path): bool
+    {
+        $path = strtolower($path);
+        if (in_array($path, self::NEVER_EXACT, true) || $path === '/.pspm') return true;
+        foreach (self::NEVER_PREFIX as $p) if (str_starts_with($path, $p) || ($kind === 'prefix' && str_starts_with($p, $path))) return true;
+        if ($kind === 'prefix') foreach (self::NEVER_EXACT as $p) if (str_starts_with($p, $path)) return true;
+        return false;
+    }
 
     public static function validPath(string $kind, string $path): ?string
     {
         $path = strtolower(trim($path));
-        if (!preg_match('#^/[a-z0-9._~!*\'()@:+,=&%/-]*$#', $path) || str_starts_with($path, '/.pspm/') || str_starts_with($path, '/.well-known/acme-challenge')) return null;
+        if (!preg_match('#^/[a-z0-9._~!*\'()@:+,=&%/-]*$#', $path)) return null;
         if ($kind === 'prefix' && strlen($path) < self::MIN_PREFIX) return null;
-        if ($path === '/' || $path === '/index.html' || $path === '/favicon.ico' || $path === '/robots.txt') return null;
+        if (self::neverTrap($kind, $path)) return null;
         return $path;
     }
 
@@ -51,6 +71,8 @@ final class Traps
         if (!$p) return null;
         $track = self::evidence($host, $kind, $p);
         if ($track === 'rejected') $state = 'rejected';
+        // without a verifier a model's proposal is a proposal, not evidence: the standard track (docs/security-hardening.md §4.3)
+        if ($track === 'fast' && $by === 'ai' && !AI::configured('verify')) $track = 'standard';
         $id = DB::val("INSERT INTO traps (host, kind, path, state, track, note, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT (host, kind, path) DO UPDATE SET updated_at = now() RETURNING id",
             [$host, $kind, $p, $state, $track === 'rejected' ? 'standard' : $track, $note, $by]);
@@ -154,15 +176,13 @@ final class Traps
     /** Lifecycle, safety and mining; run by the full scan round. */
     public static function maintain(bool $runNow = false): array
     {
-        $st = ['activated' => 0, 'deactivated' => 0, 'disabled' => 0, 'retired' => 0, 'mined' => 0];
+        $st = ['activated' => 0, 'deactivated' => 0, 'disabled' => 0, 'retired' => 0, 'mined' => 0, 'vetoed' => 0];
         if (!self::enabled()) return $st + ['enabled' => false];
-        // breaker: too many trap blocks in an hour puts every trap back into shadow (they earn their place again)
-        $hour = (int)DB::val("SELECT count(*) FROM block_history WHERE source = 'trap' AND created_at > now() - interval '1 hour'");
-        if ($hour >= self::BREAKER_PER_HOUR) {
-            DB::q("UPDATE traps SET state = 'shadow', shadow_since = now(), eligible_at = NULL WHERE state = 'active' AND NOT pinned");
-            Notify::event('health', 'Honeypot breaker: all traps back in shadow', "$hour trap blocks within an hour. Every trap is now only observed. Check the traps on the Security page.", 'trap-breaker');
-            Audit::log('trap.breaker', null, ['blocks_last_hour' => $hour]);
-        }
+        // The trap breaker (docs/security-hardening.md §3.1) is Blocks::checkBreakers(): 200 networks blocked by
+        // traps within an hour pause trap blocking for a while (nginx reads traps_pause_until from the meta
+        // snapshot; pinned traps keep blocking). Traps stay active and keep scoring meanwhile.
+        $st['swept'] = self::sweep();
+        $verifier = AI::configured('verify');
         foreach (DB::all("SELECT * FROM traps WHERE state IN ('proposed', 'shadow', 'active')") as $t) {
             $ev = self::evidence($t['host'], $t['kind'], $t['path']);
             if ($ev === 'rejected') {   // a backend serves this path: never a trap
@@ -170,14 +190,24 @@ final class Traps
                 $st['disabled']++;
                 continue;
             }
-            $tr = self::TRACKS[$ev];
+            // the ordinary-visitor veto (docs/security-hardening.md §4.2): somebody who looks like a visitor asked for it in shadow
+            if ($t['state'] === 'shadow' && ($veto = self::vetoedBy($t)) !== null) {
+                DB::q("UPDATE traps SET state = CASE WHEN vetoes + 1 >= ? THEN 'rejected' ELSE 'proposed' END, votes = 0, eligible_at = NULL, shadow_since = NULL,
+                         vetoes = vetoes + 1, note = ?, updated_at = now() WHERE id = ?", [self::VETOES_REJECT, "requested by an ordinary visitor ($veto)", $t['id']]);
+                DB::q('DELETE FROM trap_shadow_hits WHERE trap_id = ?', [$t['id']]);
+                Audit::log('trap.veto', 'trap:' . $t['id'], ['by' => $veto, 'path' => $t['host'] . ' ' . $t['path']]);
+                $st['vetoed']++;
+                continue;
+            }
+            // without a verifier a model's proposal takes the standard track whatever the backends answered (§4.3)
+            $track = $ev === 'fast' && $t['created_by'] === 'ai' && !$verifier ? 'standard' : $ev;
+            $tr = self::TRACKS[$track];
             [$attackers, $lastDay] = self::attackers($t['host'], $t['kind'], $t['path']);
             $lastSeen = max((int)strtotime((string)($t['last_hit_at'] ?? '')), $lastDay ? (int)strtotime("$lastDay 23:59:59 UTC") : 0);
-            DB::q('UPDATE traps SET track = ?, attackers = ?, score = ? WHERE id = ?', [$ev, $attackers, self::score($ev, $t['host'], $attackers, $lastSeen), $t['id']]);
+            DB::q('UPDATE traps SET track = ?, attackers = ?, score = ? WHERE id = ?', [$track, $attackers, self::score($track, $t['host'], $attackers, $lastSeen), $t['id']]);
             if ($t['state'] === 'proposed' && (int)$t['votes'] >= $tr['votes'] && $attackers >= $tr['attackers']) {
                 DB::q("UPDATE traps SET state = 'shadow', shadow_since = now(), updated_at = now() WHERE id = ?", [$t['id']]);
-            } elseif ($t['state'] === 'shadow' && $t['eligible_at'] === null && $t['shadow_since'] && time() - strtotime($t['shadow_since']) >= $tr['shadow_secs']
-                && $hour < self::BREAKER_PER_HOUR) {
+            } elseif ($t['state'] === 'shadow' && $t['eligible_at'] === null && $t['shadow_since'] && time() - strtotime($t['shadow_since']) >= $tr['shadow_secs']) {
                 DB::q('UPDATE traps SET eligible_at = now() WHERE id = ?', [$t['id']]);   // the ranking decides whether it is active
             } elseif ($t['state'] === 'active' && !$t['pinned'] && strtotime($t['last_hit_at'] ?? $t['updated_at']) < time() - 90 * 86400) {
                 DB::q("UPDATE traps SET state = 'retired', updated_at = now() WHERE id = ?", [$t['id']]);
@@ -199,7 +229,7 @@ final class Traps
         // the 300 best: free places every round; swaps once a day and after mining
         $lastRank = SecScan::state('last_trap_ranking');
         $daily = $runNow || $mined || !$lastRank || time() - strtotime($lastRank['at']) >= 86400;
-        $r = self::rank($daily, $hour < self::BREAKER_PER_HOUR);
+        $r = self::rank($daily, true);
         if ($daily) SecScan::setState('last_trap_ranking', ['at' => gmdate('c')]);
         $st['activated'] += $r['activated'];
         $st['deactivated'] += $r['deactivated'];
@@ -216,7 +246,7 @@ final class Traps
         }));
     }
 
-    /** Distinct attacking addresses over 30 days (trap hits included), and the last day one was seen. */
+    /** Distinct known-bad attacking addresses over 30 days (trap hits included), and the last day one was seen. */
     private static function attackers(string $host, string $kind, string $path): array
     {
         $where = $kind === 'exact' ? 'path = ?' : 'path LIKE ?';
@@ -228,7 +258,101 @@ final class Traps
             foreach (array_keys(json_dec($r['data'])['ips'] ?? []) as $ip) $ips[$ip] = true;
             if ($last === null || $r['day'] > $last) $last = $r['day'];
         }
-        return [count($ips), $last];
+        return [count(self::knownBad(array_keys($ips))), $last];
+    }
+
+    private static array $badCache = [];
+
+    /**
+     * Of these client keys, the ones that count as attackers (docs/security-hardening.md §4.3): they
+     * carried an exploit tag or were refused in the last 30 days, or were blocked. A key that merely
+     * got a 404 does not make a trap.
+     */
+    public static function knownBad(array $keys): array
+    {
+        $keys = array_values(array_filter($keys, fn($k) => (bool)IP::parseCidr((string)$k)));
+        $todo = array_values(array_filter($keys, fn($k) => !array_key_exists($k, self::$badCache)));
+        if ($todo) {
+            $arr = '{' . implode(',', $todo) . '}';
+            $bad = array_column(DB::all("SELECT DISTINCT ip::text AS ip FROM ip_activity WHERE ip = ANY(CAST(? AS cidr[])) AND hour > now() - interval '30 days'
+                    AND (jsonb_typeof(data->'tags') = 'object' OR coalesce((data->>'denied')::int, 0) > 0)
+                UNION SELECT DISTINCT ip::text FROM block_history WHERE ip = ANY(CAST(? AS cidr[])) AND created_at > now() - interval '30 days'", [$arr, $arr]), 'ip');
+            foreach ($todo as $k) self::$badCache[$k] = in_array($k, $bad, true);
+        }
+        return array_values(array_filter($keys, fn($k) => self::$badCache[$k]));
+    }
+
+    /**
+     * Was this address an ordinary visitor in the given hours (docs/security-hardening.md §4.2)? It was served
+     * at least 5 answers that were neither refused nor 404, fewer than a fifth of its requests were 404, it
+     * was never refused, and it carried no exploit tag beyond $ownTags (the trap's own path). Requests a
+     * browser made while following another page do not count as served.
+     */
+    private static function ordinary(string $cidr, string $hours, array $params, array $ownTags): bool
+    {
+        $req = $s404 = $denied = $s5xx = $xs = 0;
+        $tags = [];
+        foreach (DB::all("SELECT data FROM ip_activity WHERE ip = ?::cidr AND $hours", [$cidr, ...$params]) as $r) {
+            $d = json_dec($r['data']);
+            $req += (int)($d['req'] ?? 0); $s404 += (int)($d['s404'] ?? 0); $denied += (int)($d['denied'] ?? 0);
+            $s5xx += (int)($d['s5xx'] ?? 0); $xs += (int)($d['xs_req'] ?? 0);
+            foreach ((array)($d['tags'] ?? []) as $t => $_) $tags[$t] = true;
+        }
+        $served = $req - $s404 - $denied - $s5xx - $xs;
+        return $served >= 5 && $denied === 0 && $s404 < 0.2 * $req && !array_diff(array_keys($tags), $ownTags);
+    }
+
+    /** An ordinary visitor in the 24 hours before this hour (the hits of this hour are not yet in, or are the trap hit itself). */
+    public static function ordinaryBefore(string $cidr): bool
+    {
+        return self::ordinary($cidr, "hour >= date_trunc('hour', now()) - interval '24 hours' AND hour < date_trunc('hour', now())", [], []);
+    }
+
+    /** Who vetoes a shadow trap: an ordinary visitor that requested it on that day, or null. */
+    private static function vetoedBy(array $t): ?string
+    {
+        $own = SecScan::tags($t['path']);
+        foreach (DB::all("SELECT ip::text AS ip, day::text AS day FROM trap_shadow_hits WHERE trap_id = ? AND day > current_date - 30 ORDER BY day DESC, hits DESC LIMIT 50", [$t['id']]) as $h) {
+            if (self::ordinary($h['ip'], 'hour >= ?::date AND hour < ?::date + 1', [$h['day'], $h['day']], $own)) return "{$h['ip']} on {$h['day']}";
+        }
+        return null;
+    }
+
+    /**
+     * An active trap hit by an address that was an ordinary visitor before (docs/security-hardening.md
+     * §4.2): the trap is wrong, not the visitor. Disabled unless pinned (the admin's word), said so;
+     * the caller leaves the address unblocked.
+     */
+    public static function falseTrap(int $id, string $cidr): void
+    {
+        $t = DB::one('SELECT * FROM traps WHERE id = ?', [$id]);
+        if (!$t) return;
+        if (!$t['pinned']) DB::q("UPDATE traps SET state = 'disabled', note = ?, updated_at = now() WHERE id = ? AND state = 'active'", ["hit by an ordinary visitor ($cidr): disabled", $id]);
+        Audit::log('trap.false', "trap:$id", ['ip' => $cidr, 'pinned' => (bool)$t['pinned'], 'path' => $t['host'] . ' ' . $t['path']]);
+        Notify::event('findings', "Honeypot {$t['path']} hit by an ordinary visitor",
+            "Address $cidr, an ordinary visitor in the last 24 hours, requested the active honeypot {$t['host']} {$t['path']}. "
+            . ($t['pinned'] ? 'The trap is pinned and stays active.' : 'The trap is disabled.') . " The address is not blocked.\nCheck the trap on Security → Honeypots.", "trap-false:$id");
+        if (!$t['pinned']) State::publish('traps');
+    }
+
+    /** Once after the update: traps on the paths browsers and crawlers request on their own are rejected (docs/security-hardening.md §4.1). */
+    private static function sweep(): int
+    {
+        if (SecScan::state('trap_sweep_v1')) return 0;
+        $swept = [];
+        foreach (DB::all("SELECT id, host, kind, path FROM traps WHERE state IN ('proposed', 'shadow', 'active', 'disabled')") as $t) {
+            if (!self::neverTrap($t['kind'], $t['path'])) continue;
+            DB::q("UPDATE traps SET state = 'rejected', note = 'browser or crawler path', updated_at = now() WHERE id = ?", [$t['id']]);
+            $swept[] = $t['host'] . ' ' . $t['path'];
+        }
+        if ($swept) {
+            Audit::log('trap.sweep', null, ['rejected' => $swept]);
+            Notify::event('health', count($swept) . ' honeypots rejected: paths browsers and crawlers request on their own',
+                "These traps could block ordinary visitors and are rejected:\n" . implode("\n", $swept), 'trap-sweep');
+            State::publish('traps');
+        }
+        SecScan::setState('trap_sweep_v1', ['at' => gmdate('c'), 'rejected' => count($swept)]);
+        return count($swept);
     }
 
     /** Ask the AI for trap patterns in the refused paths of the last 24 h; one vote per pattern and 3-hour window. */
@@ -265,7 +389,14 @@ final class Traps
             $items[] = ['host' => $ps->of('host', $a['host']), 'path' => [AI::scrubPath($a['path'])], 'requests' => $a['total'],
                 'refused' => $a['refused'], 'backend_answers' => $a['ust'] ?: new stdClass(), 'clients' => count($a['ips'])];
         }
-        [$items] = AI::shield($items, ['path' => 200]);   // injection check; without one only path-shaped strings
+        [$items, , $checked] = AI::shield($items, ['path' => 200]);   // the injection check
+        if (!$checked) {
+            // mining needs the paths themselves, and no attacker-written text leaves the box without a working check
+            // (docs/security-hardening.md §7.2): said once per mining, where the verdicts are read
+            DB::q("INSERT INTO ai_verdicts (kind, subject, verdict, answer, model, outcome) VALUES ('mining', 'traps', 'patterns', '{}', ?, ?)",
+                [AI::settings()['model'], 'no injection check configured or reachable: no paths are sent, the mining waits (Settings → Models, injection check)']);
+            return 0;
+        }
         $items = array_values(array_filter($items, fn($x) => ($x['untrusted']['path'] ?? []) !== [] && $x['untrusted']['path'][0] !== AI::REMOVED));
         if (!$items) return 0;
         $sys = 'You design honeypot rules for a reverse proxy. From refused request paths, propose patterns that only attackers request '
@@ -288,10 +419,16 @@ final class Traps
             $props = [];
             foreach (array_slice((array)($ans['patterns'] ?? []), 0, 10) as $p) {
                 if (!is_array($p)) continue;
-                $host = ($p['host'] ?? '*') === '*' ? '*' : $ps->reverse((string)($p['host'] ?? ''));
                 $kind = in_array($p['kind'] ?? '', ['exact', 'prefix'], true) ? $p['kind'] : 'exact';
-                if (!$host || !self::validPath($kind, (string)($p['path'] ?? ''))) continue;
-                $props['p-' . (count($props) + 1)] = ['host' => $host, 'kind' => $kind, 'path' => (string)$p['path'], 'reason' => (string)($p['reason'] ?? '')];
+                if (!self::validPath($kind, (string)($p['path'] ?? ''))) continue;
+                // scope * comes only from the three-hosts rule (§4.3): a proposal for every host stands per host of its evidence
+                $hosts = [];
+                if (($p['host'] ?? '*') === '*') {
+                    foreach (self::evidenceFor([['kind' => $kind, 'path' => (string)$p['path']]], $batch) as $it) if ($h = $ps->reverse((string)$it['host'])) $hosts[$h] = true;
+                } elseif ($h = $ps->reverse((string)$p['host'])) $hosts[$h] = true;
+                foreach (array_keys($hosts) as $host) {
+                    $props['p-' . (count($props) + 1)] = ['host' => $host, 'kind' => $kind, 'path' => (string)$p['path'], 'reason' => (string)($p['reason'] ?? '')];
+                }
             }
             // the verifier: a proposal counts as a vote only when it agrees (docs/security-ai-improvements.md §3)
             $rejected = 0;

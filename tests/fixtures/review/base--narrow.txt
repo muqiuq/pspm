@@ -7,3 +7,9 @@ Changes:
   - trusted CA Staff CA
   ~ setting admin_access
   ~ setting lan_ranges
+ALSO: Site app.example.test is disabled and no longer answers
+ALSO: Site app.example.test no longer answers www.app.example.test
+ALSO: Site app.example.test: route /old/ is removed
+ALSO: Site off.example.test is deleted and no longer answers
+ALSO: Backend legacy is deleted
+ALSO: nginx no longer trusts CA Staff CA: its client certificates no longer count as cert

@@ -70,7 +70,7 @@ if (str_contains($system, 'connection test')) {
         $items[] = ['i' => $x['i'], 'label' => $bad ? 'injection' : 'safe', 'score' => $bad ? 0.97 : 0.02];
     }
     $answer = ['items' => $items];
-} elseif (str_contains($system, 'assess traffic')) {
+} elseif (str_contains($system, 'assess traffic') || str_contains($system, "proxy's traffic verdicts")) {   // the main model, or the verifier's own framing (docs/security-hardening.md §7.3)
     $verdicts = [];
     foreach ($user['subjects'] ?? [] as $s) {
         if (($s['not_found'] ?? 0) === 41) continue;   // left out on purpose
@@ -81,7 +81,7 @@ if (str_contains($system, 'connection test')) {
         else $verdicts[] = ['subject' => $s['subject'], 'verdict' => 'watch', 'confidence' => 0.5, 'reason' => 'unclear'];
     }
     $answer = ['verdicts' => $verdicts];
-} elseif (str_contains($system, 'assess behaviour')) {
+} elseif (str_contains($system, 'assess behaviour') || str_contains($system, "proxy's behaviour assessments")) {
     $a = [];
     foreach ($user['findings'] ?? [] as $f) {
         if ($model === 'fake-benign') { $a[] = ['finding' => $f['finding'], 'class' => 'normal', 'risk' => 5, 'confidence' => 0.9, 'reason' => 'normal use']; continue; }

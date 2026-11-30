@@ -8,6 +8,19 @@ final class IP
     public const NEVER_BLOCKED = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8',
         '::1/128', 'fc00::/7', 'fe80::/10'];
 
+    /**
+     * How a request was made (docs/security-hardening.md §1.2), from Sec-Fetch-Mode and
+     * Sec-Fetch-Site as logged: "none" (no mode: a script, a tool, an old browser, plain HTTP),
+     * "browser" (a browser on its own), or "xs" (a browser following another site's page, which
+     * any page can cause). pspm.shape() in Lua is the same rule.
+     */
+    public static function shape(string $mode, string $site): string
+    {
+        if ($mode === '') return 'none';
+        if ($site === 'cross-site') return 'xs';
+        return in_array($site, ['same-origin', 'same-site', 'none'], true) ? 'browser' : 'none';
+    }
+
     public static function valid(string $ip): bool
     {
         return filter_var($ip, FILTER_VALIDATE_IP) !== false;

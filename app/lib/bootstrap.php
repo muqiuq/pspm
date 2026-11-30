@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 const PSPM_APP = __DIR__ . '/..';
-const PSPM_SCHEMA = 8;   // the newest migration this code needs (db/migrations/NNNN_*.sql)
+const PSPM_SCHEMA = 9;   // the newest migration this code needs (db/migrations/NNNN_*.sql)
 
 // Paths can be moved for tests with environment variables; production uses the defaults.
 define('PSPM_ETC',   rtrim(getenv('PSPM_ETC') ?: '/etc/pspm', '/'));
@@ -15,7 +15,7 @@ define('PSPM_NGINX', PSPM_ETC . '/nginx');
 
 foreach (['util', 'db', 'crypto', 'ip', 'audit', 'settings', 'totp', 'auth', 'validate',
           'model', 'revisions', 'render', 'diff', 'live', 'status', 'state', 'access',
-          'layout', 'markdown', 'pki', 'signin', 'ai', 'notify', 'blocks', 'secscan', 'traps', 'behaviour',
+          'layout', 'markdown', 'pki', 'signin', 'ai', 'notify', 'blocks', 'addresses', 'replay', 'secscan', 'traps', 'behaviour',
           'blocklists', 'export', 'review', 'changes', 'dashboard', 'redact', 'mcp_tokens', 'mcp_tools', 'mcp_read', 'mcp_fields', 'mcp_write', 'mcp'] as $lib) {
     require_once __DIR__ . "/$lib.php";
 }

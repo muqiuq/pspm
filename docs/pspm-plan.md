@@ -281,10 +281,17 @@ Steps:
    are versioned with it. Root then writes `MANIFEST.sha256` over every file. The
    renderer is a pure function, which makes it testable with golden files (§18).
 3. **Review.** Print a summary (sites added, removed, changed) and `diff -ru current new`.
-   Changes that **open** something are marked in red: a looser access policy, a new
-   public route, a new port, a newly trusted CA, the admin host name, a new sign-in
-   provider, a changed issuer or client ID, a longer e-mail domain list, looser allowed
-   users, sign-in removed from a site. Drift found in step 1 is listed with its diff.
+   Changes that **open** something are marked in red (`OPENS`): a looser access policy, a
+   path whose effective policy got wider (the route nginx chooses for it, old against new:
+   a public route that gained a path, a route that gained a condition, a restricted route
+   removed so the path falls back to the site, a required sign-in dropped), a new port, a
+   newly trusted or **changed** CA, the admin host name, a new sign-in provider, a changed
+   issuer, client ID or sign-in host, a longer e-mail domain list, looser allowed users,
+   sign-in removed from a site. Changes that open nothing but send traffic or data
+   elsewhere, or take something away, follow as `ALSO` lines (where a backend's traffic now
+   goes, a redirect to a foreign host, a site or route removed). Stored values the
+   validation replaced come first, as `CHANGED BY VALIDATION` (§7.6). Drift found in
+   step 1 is listed with its diff.
    Then ask `Apply? [y/N]` (`--yes` skips the prompt, but not the drift confirmation of
    §6.8).
 4. **Test.**
@@ -337,8 +344,9 @@ previous config or the new, tested one.
   the certificate cannot be issued unless nginx serves the challenge.
 - After the switch, for each pending name whose DNS points at this box: a self-check of
   the challenge path, then `certbot certonly --webroot` with one certificate per site
-  (all its host names as SANs). If any certificate was issued, render and apply again,
-  with the same safety steps.
+  (all its host names as SANs). If any certificate was issued, render and apply **the same
+  revision** again, with the same safety steps; never a newer one, and never after the
+  admin refused the apply ([security-hardening.md §10.2](security-hardening.md)).
 - The ACME e-mail address is optional (*Settings*). Expiry is watched by the dashboard.
 - **Renewal:** `certbot.timer` with a deploy hook that takes the same lock as
   `install.sh`, runs `nginx -t` and reloads.
@@ -666,7 +674,11 @@ The DB is written by the web user, so `install.sh` treats it as untrusted input.
   need a variable (client host, client address) are enums.
 - **Numbers have bounds.** Body size 0–100G, timeouts 1 s–24 h, ports 1–65535 except the
   SSH ports.
-- **Checked twice:** on save in the UI, and again in the renderer.
+- **Checked twice:** on save in the UI, and again in the renderer, which renders the
+  **checked** document, never the stored one (`Model::normalizeDocument`). A stored value
+  the validators changed is listed by `install.sh` under `CHANGED BY VALIDATION`; one in a
+  field that decides access refuses the commit, the import and the apply
+  (`Model::ACCESS_FIELDS`, [security-hardening.md §10.1](security-hardening.md)).
 - **Consistency at commit:**
   - no host name in two sites
   - no duplicate match within a site
@@ -1358,6 +1370,13 @@ Pitfalls of a typical oauth2-proxy setup behind nginx, and what PSPM does instea
 - **No CRL.** nginx's `ssl_crl` would need a CRL for every CA in the bundle, a reload for
   every change, and the CA key for every update.
 - **Revoking also removes the trust** the certificate gave its addresses (§15.2).
+- **Deleting a CA, or stopping to trust it,** refuses every certificate it signed at once,
+  by issuer name (`refused_issuers` in the `certs` snapshot), because nginx trusts the CA
+  until the next apply drops it from the bundle. A deleted CA is a soft delete: its revoked
+  fingerprints stay listed, and its rows go once no release nginx may run lists it
+  ([security-hardening.md §10.3](security-hardening.md)). The issuer name is read from
+  nginx's RFC 2253 DN with its escapes undone, so names with commas or non-ASCII letters
+  match.
 
 ### 13.4 Accepted risk (R6)
 
@@ -1588,10 +1607,15 @@ sections below, it wins.
 
 | | Becomes so when | Firewall | Automatic blocks |
 |---|---|---|---|
-| **Authorised** | it presents a valid certificate, uses an access link, or signs in at an OAuth provider | web allow set: web ports only (§14.2) | never |
+| **Authorised** | it presents a valid certificate, uses an access link, or signs in at an OAuth provider | web allow set: web ports only (§14.2) | never on the sites the authorisation happened on; elsewhere judged like any other address, but blocked in nginx only ([security-hardening.md §5](security-hardening.md)) |
 | **Trusted** | an admin adds it (address or CIDR, e.g. a monitoring service) | allow set: every port | never |
 
-Every other address is *untrusted*.
+Every other address is *untrusted*. An authorisation is per site (`trusted_ips.scopes`;
+`*` is every site: admin-trusted entries, and entries from before the scopes). The
+`trusted` snapshot carries `authorised:<site>|<site>`, and nginx exempts the address from
+blocks, traps and the challenge lock on those sites only. Authorised actors stay
+*authorised* for the behaviour analysis (§15.7): their findings are reported, never turned
+into automatic blocks.
 
 - **Still watched.** Both kinds are analysed for risky behaviour (§15.7). Findings are
   shown to an admin, but never turned into automatic blocks.
@@ -1599,7 +1623,8 @@ Every other address is *untrusted*.
   within a `/64`.
 - **Revoking** a certificate or a link removes the authorisation it gave.
 - **Duration:** authorisation lasts for N days without a new authorisation (setting,
-  default 30). Trust lasts until removed.
+  default 7; a box from before 2026-11-30 keeps its 30 until an admin changes it). Trust
+  lasts until removed.
 
 ### 15.3 AI verdicts
 
@@ -1649,12 +1674,26 @@ The guards are checked in order. The AI cannot override them:
     0.95 − 0.2a, i.e. 0.95 / 0.85 / 0.75.
   - Not affected: honeypots block on the first hit (§15.5), and the unknown-host rule
     keeps its own count (§15.6).
-- **Durations escalate** per address: 1 day → 7 days → 30 days, counted over 180 days.
+- **Durations escalate** per address: 1 day → 7 days → 90 days, counted over 180 days.
   No automatic block is permanent. Manual blocks last 1 d, 7 d, 30 d or 1 year.
-- **Modes:** *enforce* (default), *dry-run*, *collect* (no AI calls). The **circuit
-  breaker** switches to *dry-run* by itself when one run would add more than 50 blocks,
-  or a day more than 300. The *Security scan* tile turns red until an admin switches
-  back.
+- **Two phases** ([security-hardening.md §11.1](security-hardening.md)): the firewall drops
+  the address for a share of the block (*Settings → Blocking and trust*, default half),
+  nginx refuses it for all of it. What the address still sends in the nginx phase is
+  counted and shown; exploit requests there bring the firewall back for the rest and step
+  the block up (`persist` in the history). Plain volume changes nothing.
+- **Statistics** ([security-hardening.md §11.3](security-hardening.md)): *Security →
+  Addresses* shows blocks by phase and per day, the re-offence rate per escalation step,
+  persistent addresses, repeat offenders, removals by admins per source and model, and the
+  record of any address or network; `bin/ai-replay.php` scores stored AI requests against
+  any model (§9 there).
+- **Modes:** *enforce* (default), *dry-run*, *collect* (no AI calls). **Circuit breakers
+  per source** ([security-hardening.md §3.1](security-hardening.md)): the decisions (AI
+  verdicts and behaviour) pause when one run would add more than 50 blocks or a day more
+  than 300; the honeypots and the unknown-host rule each pause at 200 blocks in an hour.
+  Networks (one IPv6 /48, one IPv4 /24) count once, so one spread-out scanner cannot trip
+  them. A pause lasts 6 hours, 24 after a second trip within a day, and ends by itself; an
+  admin can reset it earlier. The other sources go on. The *Security scan* tile turns red
+  while the decisions are paused, amber for the others.
 - **Remove** takes an optional reason and keeps the history. *Remove and trust* also adds
   a trust entry. *Remove all* is the bulk kill switch.
 
@@ -1668,10 +1707,16 @@ The guards are checked in order. The AI cannot override them:
     hosts.
 - **Enforcement:** the first request to an active trap from an untrusted address blocks
   that address at once in `block.lua`. The fast pass records the block, and the firewall
-  follows within a minute.
+  follows within a minute. A request a browser made while following another site's page
+  (`Sec-Fetch-Site: cross-site`, which no page can forge for its visitors) is the exception:
+  any page could cause it, so it gets the **challenge lock** instead of a block, and counts
+  nowhere as evidence ([security-hardening.md §1](security-hardening.md)). The port-80
+  server of a TLS site, which only redirects, checks no traps.
 - **Lifecycle:** *proposed* → *shadow* (matched but not enforced) → *active*. From there
   a trap can be *disabled*, or *retired* after 90 days without a hit. An admin can
-  activate, disable, pin, add or delete traps.
+  activate, disable, pin, add or delete traps. A shadow (or paused) hit that the gate
+  lets through is logged as `trap-shadow:<id>,<decision>`: the trap part counts for the
+  trap, the decision after the comma for the address.
 - **Mining:** every 3 h (only if something was refused since the last mining) and on
   *Suggest now*. The AI gets the refused paths of the last 24 h per path and host, with
   counts, status codes and backend answers, and suggests patterns. Each pattern gets at
@@ -1680,9 +1725,26 @@ The guards are checked in order. The AI cannot override them:
 
   | Backend answer | Track |
   |---|---|
-  | 404 or 410 everywhere the pattern can reach | **fast**: 1 vote, 2 attackers, 1 h in shadow |
+  | 404 or 410 everywhere the pattern can reach | **fast**: 1 vote, 3 attackers, 2 h in shadow |
   | no backend asked yet | **standard**: 3 votes, 5 attackers, 12 h in shadow |
   | anything else | **rejected**: cannot be activated, not even by hand |
+
+  Only **known-bad** addresses count as attackers: ones that carried an exploit tag, were
+  refused or were blocked in the last 30 days; an address that merely got a 404 does not
+  make a trap. Without a verifier a model's proposal takes the standard track whatever the
+  backends answered. Scope `*` comes only from the three-hosts rule below; a model's `*`
+  stands per host of its evidence ([security-hardening.md §4.3](security-hardening.md)).
+- **Never traps** ([security-hardening.md §4.1](security-hardening.md)): the paths
+  browsers and crawlers request on their own (`/favicon*`, `/apple-touch-icon*`,
+  `/robots.txt`, `/sitemap*`, `/manifest.json`, `/ads.txt`, …) and all of `/.well-known/`.
+  A prefix that covers one of them is refused as well; traps on such paths from before
+  are rejected once after the update.
+- **The shadow phase is a test** ([security-hardening.md §4.2](security-hardening.md)):
+  an address that requested the path in shadow and looks like an ordinary visitor that
+  day (served at least 5 answers, fewer than a fifth 404, never refused, no exploit tag
+  beyond the trap's own path) vetoes it: back to *proposed* without votes; three vetoes
+  reject it. An active trap hit by an address that was an ordinary visitor in the previous
+  24 hours is disabled (unless pinned) and the address is not blocked.
 
   An active trap whose path a backend later answers is disabled at once. Public routes
   are read from the configuration model.
@@ -1696,14 +1758,17 @@ The guards are checked in order. The AI cannot override them:
   - traps outside the 300 stay in shadow: matched and logged, so their score keeps growing
 - **Safety:**
   - at most 300 active traps (above)
-  - a breaker at 200 trap blocks per hour puts every trap back into shadow
+  - a breaker at 200 networks blocked by traps within an hour pauses trap blocking for a
+    while; traps stay active and keep scoring, pinned ones keep blocking (§15.4)
   - prefixes need a minimum length
 
 ### 15.6 Unknown host names
 
 Five requests within an hour for host names that no site serves block the address. This
 includes requests by IP from public addresses, which never reach the UI (§8.2). Private
-addresses are never blocked. The values are settings; 0 turns the rule off.
+addresses are never blocked. The values are settings; 0 turns the rule off. Requests a
+browser made while following another page lock instead of blocking, as for the honeypots
+(§15.5).
 
 ### 15.7 Behaviour analysis: risky behaviour
 
@@ -1788,7 +1853,11 @@ expected* is a reaction. If the time runs out with no reaction, the finding goes
 the guards of §15.4 like a *block* verdict, except for the confidence threshold, because
 the missing reaction is the decision. So never-blocked ranges, trust, recent removals by
 an admin, *dry-run* and the caps still apply. The block uses the escalating durations,
-and its reason says *risky behaviour, no reaction*. Findings about authorised or trusted
+and its reason says *risky behaviour, no reaction*. Only an assessed attack on a backend's
+login (*brute force*) goes to the firewall; volume patterns (enumeration, scraping,
+changed behaviour, probing, a disputed AI verdict) and findings nobody assessed are blocked
+in nginx only ([security-hardening.md §6](security-hardening.md)), as is the immediate
+*attack* block of any other pattern. Findings about authorised or trusted
 actors are never blocked this way. Each finding is mailed when it opens and again 2 h
 before its deadline (§8.6).
 

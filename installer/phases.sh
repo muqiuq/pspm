@@ -496,7 +496,7 @@ phase_import() {
     run "commit imported configuration" as_pspm php "$(app_dir)/bin/revision.php" commit-working "imported from $(basename "$IMPORT_FILE")" \
         || warn "The imported configuration is not valid as it is; fix it on Changes."
     ADMIN_PASSWORD=""   # the users come from the file
-    ASSUME_YES=1
+    IMPORTED=1          # the apply shows its review and asks, as for any other change
     ok "Imported; the configuration is applied next"
     phase_end ok
 }
@@ -558,9 +558,16 @@ phase_certificates() {
     letsencrypt_acls
     local live=""
     if (( issued > 0 )); then
-        info "New certificates: applying again so nginx uses them…"
-        CERT_REAPPLY=1 ASSUME_YES=1 apply_configuration "${APPLY_REVISION:-}" || { phase_end fail "re-apply failed"; return 1; }
-        live="; ${APPLY_RESULT:-applied again}"   # the summary row of phase 12 names the release before this one
+        # Only the revision this run applied (or found live) is applied again, never the newest in the
+        # database, and never after the admin said No (docs/security-hardening.md §10.2).
+        if [[ ${APPLY_CANCELLED:-0} == 1 || -z ${APPLIED_REV_ID:-} ]]; then
+            info "New certificates: nginx uses them at the next apply (this run applied nothing)."
+            live="; nginx uses them at the next apply"
+        else
+            info "New certificates: applying revision $APPLIED_REV_ID again so nginx uses them…"
+            CERT_REAPPLY=1 ASSUME_YES=1 apply_configuration "$APPLIED_REV_ID" || { phase_end fail "re-apply failed"; return 1; }
+            live="; ${APPLY_RESULT:-applied again}"   # the summary row of phase 12 names the release before this one
+        fi
     fi
     phase_end "$([[ $failed == 0 ]] && echo ok || echo warn)" "$issued issued, $failed failed$live"
 }

@@ -62,10 +62,10 @@ if (is_post()) {
         elseif (IP::neverBlocked($ip)) flash('Private, loopback and link-local ranges are never blocked.', 'danger');
         elseif ((IP::family($ip) === 4 && $len < 16) || (IP::family($ip) === 6 && $len < 32)) flash('At most a /16 (IPv4) or /32 (IPv6).', 'danger');
         else {
-            DB::q("INSERT INTO blocks (ip, source, reason, firewall, expires_at, created_by) VALUES (?::cidr, 'manual', ?, ?, now() + make_interval(days => ?), ?)
-                   ON CONFLICT (ip) DO UPDATE SET reason = excluded.reason, firewall = excluded.firewall, expires_at = excluded.expires_at",
-                [$ip, mb_substr(trim((string)post('reason')) ?: 'manual', 0, 200), !isset($_POST['nginx_only']), $days, Audit::actor()]);
-            Audit::log('block', "ip:$ip", ['days' => $days]);
+            // the firewall for the setting's share of the block, or the whole of it when ticked (docs/security-hardening.md §11.1)
+            Blocks::add($ip, 'manual', mb_substr(trim((string)post('reason')) ?: 'manual', 0, 200), $days * 86400, !isset($_POST['nginx_only']), Audit::actor(),
+                isset($_POST['fw_full']) ? 1.0 : null);
+            Audit::log('block', "ip:$ip", ['days' => $days, 'firewall' => !isset($_POST['nginx_only']), 'firewall_whole' => isset($_POST['fw_full'])]);
             State::publish('blocked');
             flash("$ip blocked for $days days.");
         }
@@ -143,7 +143,8 @@ page_start('Access', '/access');
 
   <h2 class="h6">Blocks</h2>
   <table class="table table-sm small"><thead><tr><th>Address</th><th>Source</th><th>Reason</th><th>Until</th><th></th></tr></thead><tbody>
-  <?php foreach ($blocks as $b): ?><tr><td><code><?= h($b['ip']) ?></code><?= $b['firewall'] ? '' : ' ' . badge('grey', 'nginx only') ?></td><td><?= h($b['source']) ?></td><td><?= h($b['reason']) ?></td><td><?= h(fmt_time($b['expires_at'])) ?></td>
+  <?php foreach ($blocks as $b): $fwUntil = $b['firewall'] ? ($b['firewall_until'] ?? $b['expires_at']) : null; ?><tr><td><code><?= h($b['ip']) ?></code><?= $b['firewall'] ? '' : ' ' . badge('grey', 'nginx only') ?></td><td><?= h($b['source']) ?></td><td><?= h($b['reason']) ?></td>
+    <td><?= h(fmt_time($b['expires_at'])) ?><?php if ($fwUntil): ?><div class="text-muted small">firewall <?= strtotime($fwUntil) > time() ? 'until ' . h(fmt_time($fwUntil)) : 'ended' ?><?= (int)$b['nginx_hits'] > 0 ? '; nginx saw ' . (int)$b['nginx_hits'] . ' requests' . ((int)$b['nginx_attack_hits'] > 0 ? ', ' . (int)$b['nginx_attack_hits'] . ' exploit' : '') : '' ?></div><?php endif; ?></td>
     <td><?= $canEdit ? post_button('/access', 'Unblock', ['action' => 'unblock', 'ip' => $b['ip']], 'btn-link btn-sm p-0') : '' ?></td></tr><?php endforeach; ?>
   <?php if (!$blocks): ?><tr><td colspan="5" class="text-muted">None.</td></tr><?php endif; ?>
   </tbody></table>
@@ -152,7 +153,8 @@ page_start('Access', '/access');
     <div class="col-5"><input class="form-control form-control-sm" name="ip" placeholder="203.0.113.7 or 203.0.113.0/24"></div>
     <div class="col-3"><select class="form-select form-select-sm" name="days"><option value="1">1 day</option><option value="7">7 days</option><option value="30">30 days</option><option value="365">1 year</option></select></div>
     <div class="col-4"><input class="form-control form-control-sm" name="reason" placeholder="Reason"></div>
-    <div class="col-8"><div class="form-check"><input class="form-check-input" type="checkbox" name="nginx_only" value="1" id="ngo"><label class="form-check-label small" for="ngo">nginx only (not in the firewall)</label></div></div>
+    <div class="col-8"><div class="form-check"><input class="form-check-input" type="checkbox" name="nginx_only" value="1" id="ngo"><label class="form-check-label small" for="ngo">nginx only (not in the firewall)</label></div>
+      <div class="form-check"><input class="form-check-input" type="checkbox" name="fw_full" value="1" id="fwf"><label class="form-check-label small" for="fwf">firewall for the whole time (otherwise for <?= (int)round(100 * Blocks::firewallShare()) ?>% of it, then nginx alone, so an address that keeps attacking is seen)</label></div></div>
     <div class="col-4"><button class="btn btn-outline-danger btn-sm w-100">Block</button></div>
   </form>
   <?php endif; ?>

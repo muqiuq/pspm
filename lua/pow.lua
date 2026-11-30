@@ -155,10 +155,10 @@ end
 
 -- Does the request carry a valid pass for this site and client key? Every _pspm_pass cookie
 -- counts (another host of the cookie domain could set one of its own).
-function _M.passed(site, ckey)
-    if not ready or not site or site == "" then return false end
+local function pass_exp(site, ckey)
+    if not ready or not site or site == "" then return nil end
     local ck = ngx.var.http_cookie
-    if not ck or not ck:find("_pspm_pass=", 1, true) then return false end
+    if not ck or not ck:find("_pspm_pass=", 1, true) then return nil end
     local now, life = ngx.time(), _M.settings().pass
     local n = 0
     for part in ck:gmatch("[^;]+") do
@@ -170,11 +170,22 @@ function _M.passed(site, ckey)
             local e = tonumber(exp)
             -- never longer than the current lifetime: shortening the setting shortens every pass
             if e and #mac == 64 and e > now and e <= now + life and same(pass_mac(site, ckey, exp), mac:lower()) then
-                return true
+                return e
             end
         end
     end
-    return false
+    return nil
+end
+
+function _M.passed(site, ckey)
+    return pass_exp(site, ckey) ~= nil
+end
+
+-- Was a valid pass issued at or after t (epoch)? A pass is issued for the lifetime, so its issue
+-- time is its expiry less the lifetime. The challenge lock accepts only such a pass (gate.lua).
+function _M.pass_since(site, ckey, t)
+    local e = pass_exp(site, ckey)
+    return e ~= nil and (e - _M.settings().pass) >= t
 end
 
 -- ------------------------------------------------------------------ the challenge
@@ -326,6 +337,7 @@ function _M.verify()
     ngx.header["Set-Cookie"] = "_pspm_pass=v1." .. exp .. "." .. mac .. "; Path=/; Max-Age=" .. (tonumber(exp) - now)
         .. "; HttpOnly; SameSite=Lax" .. (var.https == "on" and "; Secure" or "")
     ngx.header["Cache-Control"] = "no-store"
+    require("pspm").unlock(ckey)   -- a solved challenge ends the challenge lock (docs/security-hardening.md §1.3)
     var.pspm_outcome = "challenge-passed"
     return ngx.redirect(back, 303)
 end

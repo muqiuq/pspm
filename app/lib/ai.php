@@ -13,12 +13,14 @@ final class AI
 {
     public const DEFAULTS = ['base_url' => 'https://openrouter.ai/api/v1', 'model' => '', 'key_enc' => '', 'mode' => 'enforce',
         'daily_cap' => 200, 'min_interval_min' => 15, 'aggressiveness' => 0.5, 'analyse_authorised' => true, 'reaction_hours' => 24, 'timeout' => 180,
-        'batch' => 10, 'round_budget' => 600];
+        'batch' => 10, 'round_budget' => 600,
+        // the challenge lock (docs/security-hardening.md §1.3, §1.6): its length, and whether a watch verdict locks
+        'lock_hours' => 24, 'watch_locks' => true];
     /** A request's data at most about this size (≈ 3000 tokens): small requests answer fast. */
     public const BATCH_BYTES = 12000;
     public const ROLES = ['main' => 'Main model', 'check' => 'Injection check', 'verify' => 'Verification model'];
     public const PURPOSES = ['scan' => 'Scan verdicts', 'behaviour' => 'Behaviour', 'honeypots' => 'Honeypots', 'check' => 'Injection check',
-        'verify' => 'Verification', 'test' => 'Test'];
+        'verify' => 'Verification', 'test' => 'Test', 'replay' => 'Replay (bin/ai-replay.php; decides nothing)'];
     /** The verifier: an independent second opinion on every automatic block (docs/security-ai-improvements.md §3). */
     public const VERIFY_DEFAULTS = ['model' => '', 'base_url' => '', 'key_enc' => '', 'same_as_main' => true, 'daily_cap' => 200, 'timeout' => 180];
     /**
@@ -49,11 +51,13 @@ final class AI
         'chat' => 'Chat model (OpenAI-compatible) asked for the fixed type'];
     public const DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
     public const CHECK_DEFAULTS = ['type' => 'decisions', 'model' => '', 'base_url' => '', 'key_enc' => '', 'same_as_main' => false,
-        'daily_cap' => 10000, 'threshold' => 0.5, 'timeout' => 60];
+        'daily_cap' => 10000, 'threshold' => 0.5, 'timeout' => 60,
+        // a classifier API's labels that mean injection (a pattern, case-insensitive; docs/security-hardening.md §7.3)
+        'positive_labels' => 'injection|jailbreak|malicious|unsafe|^label_1$'];
     public const CHECK_BATCH = 100;      // strings per check call (results are cached for 24 h, so most repeat for free)
     public const DECISIONS_BATCH = 25;   // strings per decisions request: one typed question each, the state well under 32 KB
     /** Noted in prompts sent while the check is unavailable; the AI log counts them. */
-    public const CHECK_UNAVAILABLE = 'injection check unavailable: only path-shaped paths and user-agent product names';
+    public const CHECK_UNAVAILABLE = 'injection check unavailable: no attacker-written text, only the shape of the paths and the class of the user agents';
     public const REMOVED = '[removed: injection attempt]';
 
     private static ?float $roundStart = null;
@@ -110,7 +114,7 @@ final class AI
             if ($c['type'] === 'decisions' && $c['base_url'] === '') $c['base_url'] = self::DECISIONS_URL;
             return ['role' => 'check', 'model' => (string)$c['model'], 'base_url' => (string)$c['base_url'], 'key_enc' => (string)$c['key_enc'],
                 'daily_cap' => (int)$c['daily_cap'], 'type' => (string)$c['type'], 'threshold' => (float)$c['threshold'], 'same_as_main' => (bool)$c['same_as_main'],
-                'timeout' => (int)$c['timeout']];
+                'timeout' => (int)$c['timeout'], 'positive_labels' => (string)($c['positive_labels'] ?: self::CHECK_DEFAULTS['positive_labels'])];
         }
         if ($role === 'verify') {
             $v = array_replace(self::VERIFY_DEFAULTS, (array)Settings::get('ai_verify', []));
@@ -227,7 +231,15 @@ final class AI
      */
     public static function call(string $role, string $purpose, string $system, array $payload, ?object $ps = null, ?string $schema = null, ?string $batch = null): array
     {
-        $m = self::model($role);
+        return self::callModel(self::model($role), $role, $purpose, $system, $payload, $ps, $schema, $batch);
+    }
+
+    /**
+     * call() with the model given (base_url, model, key_enc, timeout as model() returns them): the replay
+     * (docs/security-hardening.md §9) sends stored requests to any model under its own role, outside every cap.
+     */
+    public static function callModel(array $m, string $role, string $purpose, string $system, array $payload, ?object $ps = null, ?string $schema = null, ?string $batch = null): array
+    {
         $request = ['system' => $system, 'user' => $payload] + ($batch !== null ? ['batch' => $batch] : []);   // "batch" is for the log only
         $log = ['role' => $role, 'purpose' => $purpose, 'model' => $m['model'], 'request' => $request,
             'pseudonyms' => $ps && method_exists($ps, 'map') ? $ps->map() : []];
@@ -345,7 +357,9 @@ final class AI
         $out = $todo = [];
         foreach ($texts as $t) {
             $row = DB::one("SELECT label, score FROM ai_check_cache WHERE hash = ? AND at > now() - interval '24 hours'", [$hash($t)]);
-            if ($row) $out[$t] = ['label' => $row['label'], 'score' => (float)$row['score']];
+            // the current threshold applies to a cached score too (a lowered one took up to a day to apply); a cached
+            // injection stays one (fail closed)
+            if ($row) $out[$t] = ['label' => $row['label'] === 'injection' || (float)$row['score'] >= $m['threshold'] ? 'injection' : 'safe', 'score' => (float)$row['score']];
             else $todo[] = $t;
         }
         foreach (array_chunk($todo, $m['type'] === 'decisions' ? self::DECISIONS_BATCH : self::CHECK_BATCH) as $chunk) {
@@ -374,38 +388,114 @@ final class AI
     {
         $texts = [];
         $norm = fn($v, int $max) => self::untrusted(is_array($v) ? (string)($v[0] ?? '') : (string)$v, $max);
-        foreach ($items as $it) foreach ($keys as $k => $max) foreach ((array)($it[$k] ?? []) as $v) $texts[] = $norm($v, $max);
+        // each string alone, and each item's strings together: an instruction split over several innocent-looking
+        // strings is classified as a whole (docs/security-hardening.md §7.2)
+        $joinedOf = function (array $it) use ($keys, $norm): string {
+            $all = [];
+            foreach ($keys as $k => $max) foreach ((array)($it[$k] ?? []) as $v) $all[] = $norm($v, $max);
+            return count($all) > 1 ? implode(' | ', $all) : '';
+        };
+        foreach ($items as $it) {
+            foreach ($keys as $k => $max) foreach ((array)($it[$k] ?? []) as $v) $texts[] = $norm($v, $max);
+            if (($j = $joinedOf($it)) !== '') $texts[] = $j;
+        }
         $res = $texts ? self::screen($texts) : [];
         $found = [];
         foreach ($items as &$it) {
             $u = [];
             $hit = false;
-            $withheld = 0;
+            $joinedHit = $res !== null && ($j = $joinedOf($it)) !== '' && ($res[$j]['label'] ?? 'injection') === 'injection';
             foreach ($keys as $k => $max) {
                 if (!array_key_exists($k, $it)) continue;
                 $vals = (array)$it[$k];
                 unset($it[$k]);
+                if ($res === null) {
+                    // no check: no attacker-written text at all, only shapes and classes (docs/security-hardening.md §7.2)
+                    if ($k === 'user_agents') $it['user_agent_class'] = self::uaClasses(array_map(fn($v) => $norm($v, $max), $vals));
+                    else $it[$k . '_shape'] = self::pathShape($vals);
+                    continue;
+                }
                 $u[$k] = [];
                 foreach ($vals as $v) {
                     $t = $norm($v, $max);
-                    if ($res === null) {
-                        // no check: only what cannot carry a sentence (a path, a product name)
-                        $safe = $k === 'user_agents' ? self::productName($t) : (self::pathShaped($t) ? $t : null);
-                        if ($safe === null) { $withheld++; continue; }
-                        $t = $safe;
-                    } elseif (($res[$t]['label'] ?? 'injection') === 'injection') {
+                    if ($joinedHit || ($res[$t]['label'] ?? 'injection') === 'injection') {
                         $hit = true; $found[] = $t; $t = self::REMOVED;
                     }
                     $u[$k][] = is_array($v) ? [$t, $v[1] ?? 1] : $t;
                 }
             }
-            $it['untrusted'] = $u;
-            if ($res === null && $u) $it['untrusted_note'] = self::CHECK_UNAVAILABLE;
-            if ($withheld) $it['withheld'] = "$withheld strings left out: no injection check";
+            if ($res === null) $it['untrusted_note'] = self::CHECK_UNAVAILABLE;
+            else $it['untrusted'] = $u;
             if ($hit) $it['injection_attempted'] = true;
         }
         unset($it);
         return [$items, array_values(array_unique($found)), $res !== null];
+    }
+
+    /** The shape of request paths without the paths themselves: how many, how deep, dotfiles, kinds of extension. */
+    public static function pathShape(array $vals): array
+    {
+        $shape = ['requests' => 0, 'distinct' => 0, 'max_depth' => 0, 'dotfile' => 0, 'extensions' => []];
+        foreach ($vals as $v) {
+            $p = (string)(is_array($v) ? ($v[0] ?? '') : $v);
+            $n = is_array($v) ? (int)($v[1] ?? 1) : 1;
+            $shape['requests'] += $n;
+            $shape['distinct']++;
+            $segs = array_values(array_filter(explode('/', explode('?', $p, 2)[0])));
+            $shape['max_depth'] = max($shape['max_depth'], count($segs));
+            if (array_filter($segs, fn($s) => str_starts_with($s, '.'))) $shape['dotfile'] += $n;
+            $ext = strtolower(pathinfo($segs ? end($segs) : '', PATHINFO_EXTENSION));
+            $class = match (true) {
+                $ext === '' => 'none',
+                in_array($ext, ['php', 'phtml', 'php7', 'phar'], true) => 'php',
+                in_array($ext, ['env', 'ini', 'conf', 'cfg', 'yml', 'yaml', 'json', 'xml', 'toml', 'properties'], true) => 'config',
+                in_array($ext, ['zip', 'tar', 'gz', 'tgz', 'bak', 'old', 'sql', '7z', 'rar', 'dump'], true) => 'archive',
+                in_array($ext, ['js', 'py', 'pl', 'sh', 'rb', 'cgi', 'asp', 'aspx', 'jsp', 'do', 'action'], true) => 'script',
+                in_array($ext, ['html', 'htm', 'css', 'png', 'jpg', 'jpeg', 'gif', 'svg', 'ico', 'woff', 'woff2', 'map', 'txt', 'pdf'], true) => 'page',
+                default => 'other',
+            };
+            $shape['extensions'][$class] = ($shape['extensions'][$class] ?? 0) + $n;
+        }
+        return $shape;
+    }
+
+    private const KNOWN_BOTS = 'Googlebot|bingbot|DuckDuckBot|Baiduspider|YandexBot|Applebot|facebookexternalhit|Twitterbot|LinkedInBot|Slackbot|Discordbot|WhatsApp|TelegramBot|UptimeRobot|Pingdom|StatusCake|Site24x7';
+    private const TOOLS = ['curl', 'wget', 'python-requests', 'python-urllib', 'go-http-client', 'okhttp', 'libwww-perl', 'java', 'sqlmap', 'nikto', 'masscan', 'zgrab',
+        'nmap', 'nuclei', 'gobuster', 'dirbuster', 'ffuf', 'httpx', 'apache-httpclient', 'node-fetch', 'axios', 'postmanruntime', 'scrapy', 'httpie', 'aiohttp', 'wpscan', 'nessus'];
+
+    /** The class of a user agent, from fixed tables: browser, known_bot (name), tool (name from an allow-list), empty, other. Never the string itself. */
+    public static function uaClass(string $ua): array
+    {
+        $ua = trim($ua);
+        if ($ua === '') return ['class' => 'empty'];
+        if (preg_match('/(' . self::KNOWN_BOTS . ')/i', $ua, $m)) return ['class' => 'known_bot', 'name' => $m[1]];
+        $product = strtolower((string)(explode('/', (string)self::productName($ua))[0] ?? ''));
+        if ($product !== '' && in_array($product, self::TOOLS, true)) return ['class' => 'tool', 'name' => $product];
+        if (str_starts_with($ua, 'Mozilla/') && preg_match('/Chrome|Safari|Firefox|Edg|OPR|Trident|Gecko/', $ua)) return ['class' => 'browser'];
+        return ['class' => 'other'];
+    }
+
+    /** The classes of several user agents, each once. */
+    public static function uaClasses(array $uas): array
+    {
+        $out = [];
+        foreach ($uas as $ua) {
+            $c = self::uaClass((string)$ua);
+            $out[$c['class'] . (isset($c['name']) ? ':' . $c['name'] : '')] = $c;
+        }
+        return array_values($out);
+    }
+
+    /**
+     * The verifier's own framing (docs/security-hardening.md §7.3): not the main prompt plus a sentence, but a
+     * reviewer who looks for the legitimate explanation first, so the two models' mistakes overlap less.
+     */
+    public static function verifyPrompt(string $task, string $schema): string
+    {
+        return "You are an independent reviewer of a reverse proxy's $task, with the same evidence as the first model but not its verdict. "
+            . 'For each item, first name the most plausible legitimate explanation of its evidence (a monitor, a crawler, a user behind a shared address, '
+            . 'a misconfigured client, an application fetching its own resources); decide for a block or an attack only when no legitimate explanation fits '
+            . "and the evidence clearly shows an attack. Answer only JSON: $schema" . self::UNTRUSTED_NOTE . self::VERIFY_NOTE;
     }
 
     /**
@@ -451,7 +541,7 @@ final class AI
                 $inj = null;
                 foreach (is_array($labels) ? $labels : [] as $l) {
                     if (!is_array($l) || !is_string($l['label'] ?? null) || !is_numeric($l['score'] ?? null)) { $inj = null; break; }
-                    if (preg_match('/injection|jailbreak|malicious|unsafe|^label_1$/i', $l['label'])) $inj = max((float)$inj, (float)$l['score']);
+                    if (@preg_match('/' . str_replace('/', '\/', $m['positive_labels'] ?? self::CHECK_DEFAULTS['positive_labels']) . '/i', $l['label'])) $inj = max((float)$inj, (float)$l['score']);
                     else $inj ??= 0.0;
                 }
                 $out[$i] = $inj === null ? ['label' => 'injection', 'score' => 1.0, 'invalid' => true]   // not the expected type: fail closed

@@ -15,6 +15,8 @@ match ($path) {
         header('Set-Cookie: b=2; Path=/site1', false);
         header('Set-Cookie: c=3; Path=/api; HttpOnly', false);
     })(),
+    '/accel-protected' => header('X-Accel-Redirect: /site3/x'),   // nginx serves another route internally: the gate runs again there
+    '/accel-public' => header('X-Accel-Redirect: /site2/'),
     default => null,
 };
 header('Content-Type: application/json');

@@ -37,8 +37,10 @@ final class Revisions
     public static function commit(string $message): array
     {
         $doc = Model::document();
-        // a provider created through MCP waits for its client secret (the document carries no secrets)
-        $errors = [...Model::checkDocument($doc), ...Signin::secretsMissing()];
+        // a provider created through MCP waits for its client secret (the document carries no secrets);
+        // a stored value that differs from its checked form in a field that decides access is re-saved first
+        [, $errors, $diffs] = Model::normalizeDocument($doc);
+        $errors = [...$errors, ...Model::differenceProblems($diffs), ...Signin::secretsMissing()];
         if ($errors) return [null, $errors];
         $sha = self::sha($doc);
         $l = self::latest();

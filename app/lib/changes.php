@@ -48,8 +48,10 @@ final class Changes
             $doc = Model::document();
             $preview ??= self::preview($doc);
             $stages['edits'] = ['from_revision' => $st['newest_revision'], 'items' => self::editItems($doc),
-                // the renderer runs Model::checkDocument() first: its errors stop Ready to apply, and so does a provider without its client secret
-                'blocking' => [...$preview['errors'], ...Signin::secretsMissing()], 'warnings' => $preview['warnings'], 'next' => self::NEXT_EDITS];
+                // the renderer checks the document first: its errors stop Ready to apply, as does a stored value that differs
+                // from its checked form in a field that decides access, and a provider without its client secret
+                'blocking' => [...$preview['errors'], ...Model::differenceProblems($preview['differences'] ?? []), ...Signin::secretsMissing()],
+                'warnings' => $preview['warnings'], 'next' => self::NEXT_EDITS];
         }
         if ($st['ready']) {
             $rev = Revisions::get($st['newest_revision']);

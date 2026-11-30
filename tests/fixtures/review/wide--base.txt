@@ -18,3 +18,11 @@ Changes:
 OPENS: site printer.example.test accepts more: lan, cleared
 OPENS: sign-in provider Example staff now uses tenant 11111111-2222-3333-4444-555555555555, client 66666666-7777-8888-9999-000000000000
 OPENS: admin host name: proxy.example.test
+ALSO: Site app.example.test no longer answers new.app.example.test
+ALSO: Traffic of shop.example.test goes to backend secure ([2001:db8::20]:443) instead of backend app (203.0.113.9:443)
+ALSO: Site shop.example.test: route /beta/ is removed
+ALSO: Site off.example.test is disabled and no longer answers
+ALSO: Site partners.app.example.test is deleted and no longer answers
+ALSO: Traffic of app.example.test, printer.example.test, intranet.example.test and team.example.test goes to 203.0.113.5:8080, 203.0.113.6:8080 instead of 203.0.113.9:443
+ALSO: nginx no longer trusts CA Partner CA: its client certificates no longer count as cert
+ALSO: Sign-in provider Partners is deleted

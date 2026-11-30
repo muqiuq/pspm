@@ -166,13 +166,13 @@ $unitMixed = ['name' => 'unit_mixed', 'title' => 'Unit mixed read', 'description
 foreach ([$unitWrite, $unitAdmin, $unitOutsider, $unitMixed] as $t) McpTools::register($t);
 $names = function (array $tok, $r = null) use ($mcp, $modern) { [, , $j] = $mcp($r ?? $modern('tools/list'), $tok); return array_column($j['result']['tools'] ?? [], null, 'name'); };
 $v = $names(['role' => 'viewer', 'scope' => 'read']);
-ok(isset($v['read_help'], $v['get_security'], $v['get_ai_log'], $v['unit_outsider']) && !isset($v['unit_admin_read']) && !isset($v['unit_write']),
+ok(isset($v['read_help'], $v['get_security'], $v['get_address'], $v['get_ai_log'], $v['unit_outsider']) && !isset($v['unit_admin_read']) && !isset($v['unit_write']),
     'MCP: tools/list for a viewer: the viewer tools, the security data too');
 $a = $names(['role' => 'admin', 'scope' => 'read']);
 ok(isset($a['unit_admin_read'], $a['get_security']) && !isset($a['unit_write']), 'MCP: an admin with a read token: no write tools, the security data');
 $w = $names(['role' => 'admin', 'scope' => 'write']);
 ok(isset($w['unit_write'], $w['unit_admin_read'], $w['read_help'], $w['unit_mixed']), 'MCP: an admin with a write token: the write tools too');
-ok(!isset($w['get_security']) && !isset($w['get_ai_log']) && !isset($w['unit_outsider']), 'MCP: a write token: no tool whose answer is mostly outsider-written text (get_security, get_ai_log)');
+ok(!isset($w['get_security']) && !isset($w['get_address']) && !isset($w['get_ai_log']) && !isset($w['unit_outsider']), 'MCP: a write token: no tool whose answer is mostly outsider-written text (get_security, get_address, get_ai_log)');
 ok(!isset($w['unit_write']['_meta']) && $w['unit_write']['annotations']['readOnlyHint'] === false
     && $w['unit_write']['annotations']['idempotentHint'] === false && $w['unit_write']['annotations']['destructiveHint'] === false,
     'MCP: write tools: readOnlyHint false, and no _meta (no requiresUserInteraction)');
@@ -187,7 +187,7 @@ ok(str_contains($raw, '"name":"unit_admin_read","title":"Unit admin read"') && s
 ok(!str_contains($raw, 'requiresUserInteraction') && !str_contains($raw, 'anthropic/'), 'MCP: requiresUserInteraction nowhere in tools/list');
 $l = $names([], $legacy('tools/list'));
 ok(isset($l['unit_write']) && !isset($l['get_security']), 'MCP: tools/list on a handshake revision: the same tools as on 2026-07-28');
-ok(str_contains(Mcp::INSTRUCTIONS, 'saves to the working copy straight away') && str_contains(Mcp::INSTRUCTIONS, 'get_security and get_ai_log')
+ok(str_contains(Mcp::INSTRUCTIONS, 'saves to the working copy straight away') && str_contains(Mcp::INSTRUCTIONS, 'get_security, get_address and get_ai_log')
     && str_contains(Mcp::INSTRUCTIONS, 'use a read token') && str_contains(Mcp::INSTRUCTIONS, 'pass its updated_at as expected') && !str_contains(Mcp::INSTRUCTIONS, 'confirm'),
     'MCP: the server instructions: writes save straight away, no outsider data for a write token, read before changing');
 
@@ -220,9 +220,9 @@ ok($lastCall()['redactor_hit'] === true, 'MCP: a redactor hit is recorded on the
 ok(str_contains($j['result']['content'][0]['text'], '"empty":{}'), 'MCP: an empty object in an answer stays {}');
 
 // ---- no outsider-written data for a token that can write (§9)
-$sentence = 'A token that can write does not read outsider-written data (get_security, get_ai_log, unit_outsider). Use a read token for that.';
+$sentence = 'A token that can write does not read outsider-written data (get_security, get_address, get_ai_log, unit_outsider). Use a read token for that.';
 eq(McpTools::withheldSentence(), $sentence, 'MCP: the sentence names every tool flagged outsider');
-foreach (['get_security', 'get_ai_log', 'unit_outsider'] as $tn) {
+foreach (['get_security', 'get_address', 'get_ai_log', 'unit_outsider'] as $tn) {
     [$st, , $j] = $mcp($modern('tools/call', ['name' => $tn, 'arguments' => []]));
     ok($st === 200 && ($j['result']['isError'] ?? null) === true && ($j['result']['content'][0]['text'] ?? '') === $sentence && !isset($j['error']) && $lastCall()['result'] === 'denied',
         "MCP: $tn with a write token: refused with the sentence (not the unknown-tool error), recorded as denied");

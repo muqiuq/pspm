@@ -4,3 +4,4 @@ Changes:
   ~ site team.example.test: sign-in
   - sign-in provider Partners
 OPENS: site team.example.test: signs in with another provider (Example staff: any account from example.test)
+ALSO: Sign-in provider Partners is deleted

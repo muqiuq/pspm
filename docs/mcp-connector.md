@@ -362,6 +362,7 @@ output from named columns (§8).
 | `list_access` | access links (label, site, grant, validity, uses, last use; never the token), cleared addresses, login bans | viewer | Access |
 | `list_certificates` | CAs (name, fingerprint, expiry, trusted, `can_issue`), client certificates (CN, label, scope, expiry, revoked) | viewer | Certificates |
 | `get_security` | blocks, block history, blocklists, trusted addresses, traps, AI verdicts, behaviour findings; filters by kind and time | viewer | Security |
+| `get_address` | the record of one address or network (2026-11-30): trust, cleared and ban state, blocks with their firewall phase, history with steps and re-arms, AI verdicts, findings, activity per hour, refused paths, failed sign-ins | viewer | Security → Addresses |
 | `get_ai_log` | AI calls: request as sent, answer, outcome, cost | viewer | Security → AI log |
 | `get_activity` | the audit log, filtered by action, actor and time | viewer | Activity |
 | `get_settings` | global and runtime settings, with every secret replaced by `…_set: true/false`; the `updated_at` of the global settings | admin | Settings |
@@ -453,7 +454,7 @@ for *Ready to apply*.
   the list before anyone reaches the console.
 - `attention`: changes that widen no access but send traffic or data to another place,
   e.g. a backend's new server address (§7.3). PSPM computes them, like `opens`.
-  `bin/review.php` does not print them, so the `install.sh` output stays as it is.
+  `install.sh` prints them after the OPENS lines, as `ALSO` (since version 0.6.1).
 - `changed_by`, `changed_at`, `via_mcp`: only in stage `edits`. They come from
   `sites.updated_by`, `backends.updated_by` and `oauth_providers.updated_by`; for
   settings, from `settings.updated_by`; for a removal, from the `site.delete`,
@@ -683,10 +684,11 @@ request paths, user agents, unknown host names, trap paths, AI reasons derived f
 block reasons, AI errors. The read tools put such text under `untrusted` keys (§9).
 Without a confirmation per write, a session that can write must not read it:
 
-- **`get_security` and `get_ai_log`** consist mostly of such text. A token with scope
-  *Read and write* does not get them: they are not in its `tools/list`, and a call gets
-  *A token that can write does not read outsider-written data (get_security,
-  get_ai_log). Use a read token for that.*
+- **`get_security`, `get_address` and `get_ai_log`** consist mostly of such text. A token
+  with scope *Read and write* does not get them: they are not in its `tools/list`, and a
+  call gets *A token that can write does not read outsider-written data (get_security,
+  get_address, get_ai_log). Use a read token for that.* (The sentence lists the tools
+  flagged `outsider`, so a new one joins it by its flag.)
 - **Every other answer** to a write token loses its `untrusted` parts, removed in the
   protocol layer for every tool, so no tool can forget it (`get_activity`, `list_access`,
   the tiles of `get_status`, the drift of `list_open_changes`, …). Where something was
@@ -1053,7 +1055,7 @@ next to its fingerprint.
     - a revoked or expired token, a role no longer admin, a disabled user, a failing
       validation: nothing saved, not counted
     - the summary in the answer holds no model-written free text
-  - write tokens and outsider-written text (§7.4): `get_security` and `get_ai_log` are not
+  - write tokens and outsider-written text (§7.4): `get_security`, `get_address` and `get_ai_log` are not
     listed and are refused with the sentence; planted outsider markers appear in no answer
     to a write token, for every tool; read tokens unchanged
   - every field (M12):
@@ -1282,7 +1284,7 @@ build differs from the sections above:
   Every write tool's description ends with *Needs a read-and-write token and the admin
   role. Saves to the working copy straight away; nothing goes live before Ready to apply
   on Changes and install.sh.*
-- A withheld call (`get_security`, `get_ai_log` with a write token) is a tool result with
+- A withheld call (`get_security`, `get_address`, `get_ai_log` with a write token) is a tool result with
   `isError`, logged as `denied`, not a JSON-RPC error. The `outsider` flag is refused on
   write tools.
 - `untrusted*` keys are removed at any depth from every answer to a write token, read or

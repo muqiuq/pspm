@@ -235,11 +235,11 @@ $l = $names($W);
 check(isset($l['smoke_write'], $l['create_site']) && !array_filter($l, fn($t) => isset($t['_meta'])) && $l['read_help']['annotations']['readOnlyHint'] === true
     && $l['smoke_write']['annotations']['readOnlyHint'] === false && str_ends_with($l['smoke_write']['description'], McpTools::WRITE_NOTE),
     'tools/list for an admin with a write token: the write tools, without _meta (no requiresUserInteraction)');
-check(!isset($l['get_security']) && !isset($l['get_ai_log']), 'tools/list for a write token: no get_security, no get_ai_log (outsider-written data)');
+check(!isset($l['get_security']) && !isset($l['get_address']) && !isset($l['get_ai_log']), 'tools/list for a write token: no get_security, no get_address, no get_ai_log (outsider-written data)');
 [, , $j] = rpc(RT, $R, 'tools/call', ['name' => 'smoke_write', 'arguments' => ['host' => 'a.example.test']]);
 check(($j['error']['code'] ?? 0) === -32602 && str_starts_with($j['error']['message'], 'Unknown tool: smoke_write.'), 'a read token cannot write: the tool is unknown to it');
 [, , $j] = rpc(UI, $W, 'tools/call', ['name' => 'get_security', 'arguments' => []]);
-check(($j['result']['isError'] ?? null) === true && text($j) === 'A token that can write does not read outsider-written data (get_security, get_ai_log). Use a read token for that.'
+check(($j['result']['isError'] ?? null) === true && text($j) === 'A token that can write does not read outsider-written data (get_security, get_address, get_ai_log). Use a read token for that.'
     && lastCall()['result'] === 'denied', 'a write token calls get_security: refused with the sentence, denied');
 
 // ---- writes: saved at once, on every revision

@@ -102,6 +102,38 @@ function _M.cleared(site, key)
     return ngx.shared.pspm_cleared:get(site .. "|" .. key) ~= nil
 end
 
+-- The CN of a DN as nginx gives it ($ssl_client_i_dn, RFC 2253): "CN=Z\C3\BCrich CA,O=X" is
+-- "Zürich CA". \XX is a byte in hex, \c an escaped character, and the value ends at an
+-- unescaped comma. The CN is the attribute at the start or after a comma, not "CN=" inside
+-- another value. nil without a CN.
+local function issuer_cn(dn)
+    local s
+    if dn:sub(1, 3) == "CN=" then s = 1 else
+        local p = dn:find(",CN=", 1, true)
+        if not p then return nil end
+        s = p + 1
+    end
+    local i, out = s + 3, {}
+    while i <= #dn do
+        local c = dn:sub(i, i)
+        if c == "\\" then
+            local h = dn:sub(i + 1, i + 2)
+            if h:match("^%x%x$") then out[#out + 1] = string.char(tonumber(h, 16)); i = i + 3
+            else out[#out + 1] = dn:sub(i + 1, i + 1); i = i + 2 end
+        elseif c == "," then break
+        else out[#out + 1] = c; i = i + 1 end
+    end
+    return table.concat(out)
+end
+_M.issuer_cn = issuer_cn
+
+-- Is name one of the "|"-separated names in list?
+local function listed(list, name)
+    if not list or list == "" or not name then return false end
+    for cn in list:gmatch("[^|]+") do if cn == name then return true end end
+    return false
+end
+
 -- A valid client certificate in scope for this site (plan §13.3). nginx verified it
 -- against the CA bundle; the dict holds revocations and scopes by SHA-1 fingerprint.
 function _M.cert_ok(site)
@@ -109,23 +141,81 @@ function _M.cert_ok(site)
     if var.ssl_client_verify ~= "SUCCESS" then return false end
     local fp = var.ssl_client_fingerprint
     if not fp or fp == "" then return false end
+    local meta = ngx.shared.pspm_meta
+    local issuer = issuer_cn(var.ssl_client_i_dn or "")
+    -- A CA an admin deleted or stopped trusting is refused by its name until the next apply
+    -- drops it from the bundle, whatever PSPM knows about the certificate (docs/security-hardening.md §10.3).
+    if listed(meta:get("certs:refused_issuers"), issuer) then return false end
     local v = ngx.shared.pspm_certs:get(fp)
     if v == nil then
         -- Not issued by PSPM. With strict mode, a certificate from a CA that PSPM issues
         -- with is refused; one from a trust-only CA counts (plan §13.3).
-        local meta = ngx.shared.pspm_meta
         if meta:get("certs:strict") ~= "1" then return true end
-        local issuer = (var.ssl_client_i_dn or ""):match("CN=([^,/]+)")
-        local managed = meta:get("certs:managed") or ""
-        if issuer then
-            for cn in managed:gmatch("[^|]+") do if cn == issuer then return false end end
-        end
+        if listed(meta:get("certs:managed"), issuer) then return false end
         return true
     end
     if v == "revoked" then return false end
     if v == "all" then return true end
     for s in v:gmatch("[^,]+") do if s == site then return true end end
     return false
+end
+
+-- ------------------------------------------------------------------ request shape and the lock
+
+-- How the request was made (docs/security-hardening.md §1.2), from the Fetch Metadata headers a
+-- browser sets and no page can change: "none" (no Sec-Fetch-Mode: a script, a tool, an old
+-- browser, anything over plain HTTP), "browser" (a browser on its own: same-origin, same-site
+-- or none), or "xs" (a browser following another site's page: cross-site). IP::shape() in PHP
+-- is the same rule.
+function _M.shape()
+    local var = ngx.var
+    local mode = var.http_sec_fetch_mode
+    if not mode or mode == "" then return "none" end
+    local site = var.http_sec_fetch_site or ""
+    if site == "cross-site" then return "xs" end
+    if site == "same-origin" or site == "same-site" or site == "none" then return "browser" end
+    return "none"
+end
+
+-- Addresses the blocks, the traps and the lock never touch on this site: the LAN, cleared for
+-- the site, a certificate in scope, trusted; an authorised address on the sites of its
+-- authorisation ("authorised:<site>|<site>", docs/security-hardening.md §5).
+function _M.exempt(site, ip, key)
+    if ngx.var.pspm_lan == "1" or _M.cleared(site, key) or _M.cert_ok(site) then return true end
+    local t = _M.trusted(ip)
+    if not t then return false end
+    if t == "trusted" or t == "authorised" then return true end
+    local list = t:match("^authorised:(.+)$")
+    if not list or not site or site == "" then return false end
+    for s in list:gmatch("[^|]+") do if s == site then return true end end
+    return false
+end
+
+-- The challenge lock (docs/security-hardening.md §1.3): a locked client key is answered with the
+-- browser challenge on every site until it solves one. In the dict only: a reload keeps the
+-- locks, a restart ends them. hours: the lock's length, else the setting (meta snapshot, 24).
+function _M.lock(key, hours)
+    local d = ngx.shared.pspm_suspect
+    if not d then return false end
+    local h = tonumber(hours or "") or tonumber(ngx.shared.pspm_cfg:get("lock_hours") or "") or 24
+    if h < 1 then h = 1 elseif h > 168 then h = 168 end
+    return (d:set(key, ngx.time(), h * 3600))
+end
+
+-- When the key was locked (epoch), or nil.
+function _M.locked(key)
+    local d = ngx.shared.pspm_suspect
+    return d and d:get(key) or nil
+end
+
+function _M.unlock(key)
+    local d = ngx.shared.pspm_suspect
+    if d then d:delete(key) end
+end
+
+function _M.locks()
+    local d = ngx.shared.pspm_suspect
+    return d and #d:get_keys(0) or 0
 end
 
 -- Block an address in nginx at once (trap hit, unknown-host rule). The scan job records it
@@ -169,6 +259,20 @@ function _M.trap(host, uri)
     return nil
 end
 
+-- Is trap id pinned? Pinned traps keep blocking while the trap breaker pauses the rest
+-- (docs/security-hardening.md §3.1); the ids come with the traps snapshot ("# pinned 1,5").
+local pinned_serial, pinned = nil, {}
+function _M.trap_pinned(id)
+    local m = ngx.shared.pspm_meta
+    local serial = m:get("traps:serial")
+    if serial ~= pinned_serial then
+        pinned = {}
+        for x in (m:get("traps:pinned") or ""):gmatch("[^,]+") do pinned[x] = true end
+        pinned_serial = serial
+    end
+    return pinned[tostring(id)] == true
+end
+
 -- Deny the request the way the site wants it (403 / 404 / close / redirect).
 function _M.deny()
     local var = ngx.var
@@ -206,12 +310,18 @@ function _M.load(name)
     local entries, meta = read_snapshot(name)
     if not entries then return nil, "no file" end
     local now = ngx.time()
-    local keep, n, skipped = {}, 0, 0
+    local keep, n, skipped, best = {}, 0, 0, {}
     for _, e in ipairs(entries) do
         local key, exp, val = e[1], e[2], e[3]
-        if exp == 0 or exp > now then
+        -- a key may come twice (a block's firewall phase and its whole length, docs/security-hardening.md §11.1):
+        -- the longest expiry wins, whatever the order
+        local longer = best[key] == nil or (best[key] ~= 0 and (exp == 0 or exp > best[key]))
+        if (exp == 0 or exp > now) and longer then
             local ok, err = d:set(key, val, exp == 0 and 0 or (exp - now))
-            if ok then keep[key] = true; n = n + 1 else skipped = skipped + 1 end
+            if ok then
+                if not keep[key] then n = n + 1 end   -- keys, not lines
+                keep[key] = true; best[key] = exp
+            else skipped = skipped + 1 end
         end
     end
     for _, k in ipairs(d:get_keys(0)) do
@@ -252,6 +362,7 @@ function _M.status()
     for name in pairs(DICTS) do
         out[name] = { serial = m:get(name .. ":serial"), count = m:get(name .. ":count") }
     end
+    out.locks = { count = _M.locks() }
     return out
 end
 

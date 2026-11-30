@@ -9,7 +9,9 @@
 #   sudo /opt/pspm/install.sh firewall off|on      kill switch for the firewall layer
 #   sudo /opt/pspm/install.sh report               one text file with everything needed for debugging
 #
-#   options: --yes  --dry-run  --discard-drift  --retry-certs  --verbose  --skip-upgrade  --force-os
+#   options: --yes  --dry-run  --discard-drift  --retry-certs  --accept-normalized  --verbose  --skip-upgrade  --force-os
+#            (--accept-normalized applies a revision whose stored values the checks replaced in fields that
+#             decide access; without it such a revision is refused and the differences are listed)
 #
 # Every run writes /var/log/pspm/install-<timestamp>.log (install-latest.log points to it).
 # Exit status: 0 ok · 1 failed (live state unchanged, or rolled back) · 2 applied with
@@ -32,8 +34,8 @@ main() {
     done
 
     COMMAND=install
-    ASSUME_YES=0 DRY_RUN=0 DISCARD_DRIFT=0 RETRY_CERTS=0 SKIP_UPGRADE=0 FORCE_OS=0
-    APPLY_REVISION="" UPDATE_TO="" UPDATED_FROM="" FIREWALL_ARG="" IMPORT_FILE=""
+    ASSUME_YES=0 DRY_RUN=0 DISCARD_DRIFT=0 RETRY_CERTS=0 SKIP_UPGRADE=0 FORCE_OS=0 ACCEPT_NORMALIZED=0 IMPORTED=0
+    APPLY_REVISION="" UPDATE_TO="" UPDATED_FROM="" FIREWALL_ARG="" IMPORT_FILE="" APPLIED_REV_ID=""
     UPDATE_PASS_ARGS=()
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -45,6 +47,7 @@ main() {
             --dry-run) DRY_RUN=1 ;;
             --discard-drift) DISCARD_DRIFT=1; UPDATE_PASS_ARGS+=(--discard-drift) ;;
             --retry-certs) RETRY_CERTS=1; UPDATE_PASS_ARGS+=(--retry-certs) ;;
+            --accept-normalized) ACCEPT_NORMALIZED=1; UPDATE_PASS_ARGS+=(--accept-normalized) ;;
             --verbose|-v) VERBOSE=1; UPDATE_PASS_ARGS+=(--verbose) ;;
             --skip-upgrade) SKIP_UPGRADE=1 ;;
             --force-os) FORCE_OS=1; UPDATE_PASS_ARGS+=(--force-os) ;;

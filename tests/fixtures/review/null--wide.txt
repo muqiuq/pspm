@@ -20,10 +20,7 @@ Changes:
   ~ setting hsts
 OPENS: new site app.example.test, reachable by: lan, cleared, cert, or Microsoft sign-in (Example staff: groups aaaa1111-2222-3333-4444-555566667777; e-mails ops@example.test)
 OPENS: site app.example.test: route /public/ /assets/ is public
-OPENS: site app.example.test: route /health is public
 OPENS: new site shop.example.test, reachable by: public
-OPENS: site shop.example.test: route /members/ accepts Microsoft sign-in as an alternative
-OPENS: site shop.example.test: route /beta/ accepts Microsoft sign-in as an alternative
 OPENS: new site printer.example.test, reachable by: public
 OPENS: new site off.example.test, reachable by: cert
 OPENS: new site intranet.example.test, reachable by: cert, and only after Microsoft sign-in (Example staff: e-mail domains example.test)
@@ -37,3 +34,7 @@ OPENS: new sign-in provider Partners: tenant 22222222-3333-4444-5555-66666666666
 OPENS: admin host name: admin.example.test
 OPENS: admin UI reachable by: lan, cert, public
 OPENS: LAN ranges now include: 203.0.113.0/24
+ALSO: Site app.example.test: route /old/ redirects to https://www.example.test/new/, which is not a site of this proxy
+ALSO: Site shop.example.test sends the header X-Env: prod to the backend
+ALSO: Site shop.example.test sends Host: shop.internal.test to the backend
+ALSO: Site printer.example.test redirects refused requests to https://elsewhere.test/, which is not a site of this proxy

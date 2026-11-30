@@ -123,6 +123,20 @@ t3=$(tmo pspm-allowweb4 203.0.113.7)
 [[ -n $t3 && $t3 -gt $t2 ]] && ok "past its reload deadline the set is reloaded ($t2 → $t3)" || bad "no reload at the deadline: $t2 → $t3"
 jq -e '.errors == [] and .sets["pspm-allowweb4"] >= 1 and .sets["pspm-block4"] >= 1' /var/lib/pspm/status/firewall.json >/dev/null \
     && ok "firewall status: no errors" || bad "firewall status: $(jq -c '{sets, errors}' /var/lib/pspm/status/firewall.json)"
+# the firewall phase of a block (docs/security-hardening.md §11.1): the ipset entry lasts the phase, nginx refuses for the whole block
+ph=$(pp phase); php /usr/local/lib/pspm/pspm-agent.php sync >/dev/null 2>&1
+f1=$(tmo pspm-block4 192.0.2.88)
+[[ -n $f1 && $f1 -le 12 && $f1 -ge 1 ]] && ok "firewall phase: the ipset entry lasts the phase (published $ph s, timeout $f1 s)" || bad "firewall phase timeout: '$f1' (published $ph)"
+ip addr add 192.0.2.88/32 dev lo 2>/dev/null
+blk() { curl -s -m 5 --interface 192.0.2.88 --resolve big.pspm.test:80:127.0.0.1 -o /dev/null -w '%{http_code}' http://big.pspm.test/ || true; }
+c=$(blk); [[ $c == 000 ]] && ok "nginx refuses the blocked address during the firewall phase (444)" || bad "blocked address at nginx: $c"
+sleep 13; php /usr/local/lib/pspm/pspm-agent.php sync >/dev/null 2>&1
+f2=$(tmo pspm-block4 192.0.2.88); [[ -z $f2 ]] && ok "after the phase the firewall entry is gone" || bad "entry still in the set after the phase: $f2"
+c=$(blk); [[ $c == 000 ]] && ok "… and nginx still refuses it for the rest of the block (444)" || bad "after the phase at nginx: $c"
+ip addr del 192.0.2.88/32 dev lo 2>/dev/null
+ad=$(pp addresses)
+jq -e '.blocked_now.nginx_phase >= 1 and .record_blocks == 1 and .record_history == 1 and .step == 1 and .firewall_until != null and (.precision_sources | index("ai") != null)' <<<"$ad" >/dev/null \
+    && ok "address statistics: the block in its nginx phase, the record with its history step" || bad "address statistics: $ad"
 # start → callback round trip: oauth2-proxy must get back the CSRF cookie it set at /oauth2/start.
 # With it, the fake code fails at Microsoft (500); without it, oauth2-proxy answers 403.
 cb() {
@@ -165,6 +179,13 @@ grep -q "Rolling back" /var/log/pspm/install-latest.log && bad "admin host = sig
 # UI probes use / (303 to the login page once the gate lets in, 403 otherwise): /login is limited to 10/min
 ui() { curl -sk -o /dev/null -w '%{http_code}' --resolve "auth.pspm.test:443:$1" https://auth.pspm.test/; }
 c=$(ui "$lanip"); [[ $c == 303 ]] && ok "shared host: the UI answers from the LAN ($lanip): $c" || bad "shared host UI from LAN: $c"
+# the Addresses tab (docs/security-hardening.md §11.3) over HTTPS with a signed-in session: it renders, the lookup finds the seeded address
+stok=$(pp session)
+c=$(curl -sk -o /tmp/addr.html -w '%{http_code}' --resolve "auth.pspm.test:443:$lanip" -b "__Host-pspm=$stok" 'https://auth.pspm.test/security?tab=addresses&q=192.0.2.88')
+[[ $c == 200 ]] && grep -q 'Blocked now' /tmp/addr.html && grep -q '192.0.2.88/32' /tmp/addr.html && grep -q 'Block history' /tmp/addr.html && grep -q 'e2e: firewall phase' /tmp/addr.html \
+    && ok "the Addresses tab renders and the lookup finds the seeded address" || bad "Addresses tab: $c $(grep -o '<title>[^<]*' /tmp/addr.html | head -n1) $(grep -c 192.0.2.88 /tmp/addr.html) hits"
+c=$(curl -sk -o /tmp/addr2.html -w '%{http_code}' --resolve "auth.pspm.test:443:$lanip" -b "__Host-pspm=$stok" 'https://auth.pspm.test/security?tab=addresses&q=nonsense')
+[[ $c == 200 ]] && grep -q 'Not an address or network' /tmp/addr2.html && ok "the Addresses tab: a bad lookup says so" || bad "Addresses tab, bad lookup: $c"
 c=$(ui 127.0.0.1); [[ $c == 403 ]] && ok "shared host: the UI refuses a non-LAN address: $c" || bad "shared host UI from 127.0.0.1: $c"
 loc=$(curl -sk -o /dev/null -w '%{http_code} %{redirect_url}' --resolve auth.pspm.test:443:127.0.0.1 'https://auth.pspm.test/oauth2/start?rd=https%3A%2F%2Fsso.pspm.test%2F')
 [[ $loc == "302 https://login.microsoftonline.com/"* ]] && ok "shared host: /oauth2/ is public and hands over to Microsoft" || bad "shared host /oauth2/: $loc"

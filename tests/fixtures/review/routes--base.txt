@@ -1,0 +1,12 @@
+Changes:
+  ~ site app.example.test: routes
+  ~ site shop.example.test: routes
+  ~ site intranet.example.test: routes
+  ~ trusted CA Staff CA: cert_pem, fingerprint_sha256
+  ~ sign-in provider Example staff
+OPENS: site shop.example.test: /admin/ lost its own route and is reachable by: public
+OPENS: CA Staff CA changed: nginx trusts another certificate for client certificates (SHA-256 ef56ef56ef56ef56… → ab12ab12ab12ab12…)
+OPENS: sign-in provider Example staff answers on auth.example.test instead of login.example.test
+ALSO: Traffic of app.example.test, new route /device/, goes to backend secure ([2001:db8::20]:443)
+ALSO: Site shop.example.test: route /admin/ is removed
+ALSO: Site intranet.example.test: route /api/ is removed

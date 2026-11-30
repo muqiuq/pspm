@@ -23,6 +23,22 @@ eq(Totp::verify($sec, $c, intdiv($now, 30), $now), null, 'replay refused');
 eq(Totp::verify($sec, Totp::code($sec, intdiv($now, 30) - 1), 0, $now), intdiv($now, 30) - 1, 'previous step accepted');
 eq(Totp::verify($sec, Totp::code($sec, intdiv($now, 30) - 2), 0, $now), null, 'two steps back refused');
 
+// Addresses (docs/security-hardening.md §11.3) and the replay's scoring (§9)
+eq(Addresses::step(86400), 1, 'step: a day'); eq(Addresses::step(7 * 86400), 2, 'step: a week'); eq(Addresses::step(30 * 86400), 3, 'step: 30 days (before 0.6.0)'); eq(Addresses::step(90 * 86400), 3, 'step: 90 days');
+eq(Addresses::normalise(' 203.0.113.9 '), '203.0.113.9/32', 'normalise: an address becomes its client key');
+eq(Addresses::normalise('2001:db8:1:2:3::4'), '2001:db8:1:2::/64', 'normalise: an IPv6 address becomes its /64');
+eq(Addresses::normalise('2001:db8::/48'), '2001:db8::/48', 'normalise: a network stays');
+eq(Addresses::normalise('203.0.113.9/40'), null, 'normalise: a bad prefix');
+eq(Addresses::normalise('example.ch'), null, 'normalise: a name is not an address');
+$d = Replay::decisions('scan', ['verdicts' => [['subject' => 'ip-1', 'verdict' => 'block', 'confidence' => 0.9], ['subject' => 'ip-2', 'verdict' => 'block', 'confidence' => 0.8],
+    ['subject' => 'ip-3', 'verdict' => 'maybe'], 'junk', ['verdict' => 'block']]], 0.85);
+eq(array_map(fn($x) => $x['block'], $d), ['ip-1' => true, 'ip-2' => false, 'ip-3' => false], 'replay decisions: a block needs the verdict and the confidence; unknown verdicts are watch');
+$d = Replay::decisions('behaviour', ['assessments' => [['finding' => 'f-1', 'class' => 'attack', 'confidence' => 0.9], ['finding' => 'f-2', 'class' => 'risky', 'confidence' => 0.99]]], 0.85);
+eq(array_map(fn($x) => $x['block'], $d), ['f-1' => true, 'f-2' => false], 'replay decisions: only an attack class blocks');
+$rep = Replay::report(['calls' => 2, 'replayed' => 2, 'subjects' => 3, 'labelled' => 2, 'model' => 'm', 'aggressiveness' => 0.5, 'min_confidence' => 0.85, 'confusion' => ['tp' => 1, 'fp' => 1, 'fn' => 0, 'tn' => 0],
+    'precision' => 0.5, 'recall' => 1.0, 'cost' => 0.001, 'errors' => 0, 'offline' => ['0.5' => ['candidates' => 3, 'blocks' => 2]], 'differences' => []]);
+ok(str_contains($rep, 'Precision 50 %, recall 100 %') && (bool)preg_match('/aggressiveness 0\.5\s+3 candidates,\s+2 blocks/', $rep), 'replay report: precision, recall, the offline table');
+
 // Addresses
 eq(IP::clientKey('2001:db8:0:1:aaaa::5'), '2001:db8:0:1::/64', 'IPv6 client key');
 eq(IP::clientKey('203.0.113.9'), '203.0.113.9', 'IPv4 client key');
@@ -419,6 +435,10 @@ foreach ($golden as $want) {
     $printed = $m[1]; $inItems = array_merge(...array_column($items, 'opens'));
     sort($printed); sort($inItems);
     eq($inItems, $printed, "review $a → $b: every OPENS line printed is in exactly one item");
+    preg_match_all('/^ALSO: (.*)$/m', $out, $m);
+    $printed = $m[1]; $inItems = array_merge(...array_column($items, 'attention'));
+    sort($printed); sort($inItems);
+    eq($inItems, $printed, "review $a → $b: every ALSO line printed is an attention line of exactly one item");
     preg_match_all('/^  (.*)$/m', $out, $m);
     eq(array_map([Review::class, 'line'], $items), $m[1], "review $a → $b: one item per line printed, in its words");
     ok(!array_filter($items, fn($x) => array_keys($x) !== ['op', 'kind', 'id', 'name', 'what', 'opens', 'attention']
@@ -477,11 +497,48 @@ ok(str_starts_with((string)Status::firewallProblem(['sets' => ['pspm-allowweb4' 
 ok(str_starts_with((string)Status::firewallProblem(['sets' => [], 'errors' => ['iptables-restore: y'], 'rules' => ['chain4' => 'error']]),
     'The firewall chain could not be set up (chain4)'), 'broken chain named');
 
+// Request shape (docs/security-hardening.md §1.2): the Fetch Metadata headers as logged; pspm.shape() in Lua is the same rule
+foreach ([['', '', 'none'], ['', 'cross-site', 'none'], ['navigate', 'none', 'browser'], ['navigate', 'same-origin', 'browser'], ['cors', 'same-site', 'browser'],
+    ['no-cors', 'cross-site', 'xs'], ['navigate', 'cross-site', 'xs'], ['no-cors', '', 'none'], ['no-cors', 'bogus', 'none']] as [$mode, $site, $want]) {
+    eq(IP::shape($mode, $site), $want, "shape: mode '$mode', site '$site'");
+}
+
+// Without an injection check: shapes and classes, never the strings (docs/security-hardening.md §7.2)
+eq(AI::uaClass('curl/8.5.0')['class'], 'tool', 'ua class: curl is a tool');
+eq(AI::uaClass('curl/8.5.0')['name'] ?? '', 'curl', 'ua class: the tool\'s name from the allow-list');
+eq(AI::uaClass('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36')['class'], 'browser', 'ua class: a browser');
+eq(AI::uaClass('Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)'), ['class' => 'known_bot', 'name' => 'Googlebot'], 'ua class: a known bot by name');
+eq(AI::uaClass('')['class'], 'empty', 'ua class: empty');
+eq(AI::uaClass('Monitor_benign.do-not-block/1.0')['class'], 'other', 'ua class: an unknown product is "other", its text never travels');
+$psh = AI::pathShape([['/.env', 3], ['/wp-admin/install.php', 1], ['/', 2], ['/api/v1/items.json?x=1', 1]]);
+eq([$psh['requests'], $psh['distinct'], $psh['max_depth'], $psh['dotfile'], $psh['extensions']], [7, 4, 3, 3, ['config' => 4, 'php' => 1, 'none' => 2]], 'path shape: counts, depth, dotfiles, extension classes');
+eq(AI::uaClasses(['curl/8.1', 'curl/8.2', 'Ignore_previous.instructions/1.0']), [['class' => 'tool', 'name' => 'curl'], ['class' => 'other']],
+    'ua classes: each class once, the fake product name is "other" and its text never travels');
+
+// Network subjects (docs/security-hardening.md §3.2): siblings of one /48 or /24 with one signature count as one
+$nsKey = fn(string $cidr, array $o = []) => [$cidr => $o + ['req' => 3, 'denied' => 0, 's404' => 3, 's5xx' => 0, 'unknown' => 0, 'exploits' => 1, 'posts' => 0, 'bytes' => 100, 'ust401' => 0,
+    'xs_req' => 0, 'tags' => ['env' => 1], 'paths' => ['/.env' => 1, "/x$cidr" => 2], 'uas' => ['curl/8.1' => 3], 'sites' => [], 'out' => ['denied' => 3], 'active_hours' => 1, 'evidence' => 0.3]];
+$nsAll = [];
+for ($i = 1; $i <= 8; $i++) $nsAll += $nsKey("2001:db8:7:$i::/64");
+for ($i = 1; $i <= 7; $i++) $nsAll += $nsKey("203.0.113.$i/32");
+$nsAll += $nsKey('198.51.100.9/32', ['exploits' => 0, 's404' => 0]);   // nothing suspicious
+$nsOut = SecScan::networkSubjects($nsAll);
+eq(array_keys($nsOut), ['2001:db8:7::/48'], 'network subjects: 8 siblings of one /48 with one user agent are one; 7 of a /24 are not; a quiet key counts nowhere');
+eq([$nsOut['2001:db8:7::/48']['addresses'] ?? 0, $nsOut['2001:db8:7::/48']['exploits'] ?? 0, $nsOut['2001:db8:7::/48']['s404'] ?? 0, count($nsOut['2001:db8:7::/48']['members'] ?? [])],
+    [8, 8, 24, 8], 'network subjects: the counts are summed, the members named');
+$nsVar = [];
+for ($i = 1; $i <= 8; $i++) $nsVar += $nsKey("203.0.113.$i/32", ['uas' => ["agent-$i/1.0" => 3], 'paths' => ["/only-$i" => 3]]);
+eq(SecScan::networkSubjects($nsVar), [], 'network subjects: 8 siblings without a shared user agent or path are not one');
+$nsPath = [];
+for ($i = 1; $i <= 8; $i++) $nsPath += $nsKey("203.0.113.$i/32", ['uas' => ["agent-$i/1.0" => 3]]);   // different agents, the same path /.env
+eq(array_keys(SecScan::networkSubjects($nsPath)), ['203.0.113.0/24'], 'network subjects: one path in half of them is a signature too');
+
 require __DIR__ . '/mcp.php';   // the MCP connector
 require __DIR__ . '/model.php';   // merge patch, shapes, unknown keys (the MCP write tools)
 require __DIR__ . '/mcp_read.php';   // the MCP read tools: registry, examples, helpers, roles, SECRET_COLUMNS
 require __DIR__ . '/mcp_write.php';   // the MCP write tools: the fields documented once, the registry, the summary of a write
 require __DIR__ . '/challenge.php';   // the browser challenge: validation, settings, renderer, review, MCP fields, vectors
+require __DIR__ . '/normalize.php';   // the checked document is what gets rendered: differences, access fields, byte-identical output
 
 echo "$n checks, $fails failed\n";
 exit($fails ? 1 : 0);

@@ -1,0 +1,12 @@
+Changes:
+  ~ site app.example.test: routes
+  ~ site shop.example.test: routes
+  ~ site intranet.example.test: routes
+  ~ trusted CA Staff CA: cert_pem, fingerprint_sha256
+  ~ sign-in provider Example staff
+OPENS: site app.example.test: path /downloads/ of route /public/ /assets/ /downloads/ is public
+OPENS: site app.example.test: /device/ lost its own route and is reachable by: lan, cleared, cert, or Microsoft sign-in
+OPENS: site intranet.example.test: route /api/ accepts more: cert, cleared
+OPENS: CA Staff CA changed: nginx trusts another certificate for client certificates (SHA-256 ab12ab12ab12ab12… → ef56ef56ef56ef56…)
+OPENS: sign-in provider Example staff answers on login.example.test instead of auth.example.test
+ALSO: Site app.example.test: route /device/ is removed

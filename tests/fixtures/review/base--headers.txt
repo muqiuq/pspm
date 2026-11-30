@@ -4,3 +4,11 @@ Changes:
   ~ backend app: servers
   ~ backend secure: tls_verify, tls_name, custom_ca
   ~ backend legacy: protocol
+ALSO: Traffic of app.example.test, route /device/, goes to backend legacy (203.0.113.30:80) instead of backend secure ([2001:db8::20]:443)
+ALSO: Site app.example.test passes the sign-in access token to the backend
+ALSO: Site app.example.test passes more sign-in headers to the backend: X-Forwarded-Groups
+ALSO: Site shop.example.test sends the header X-Env: staging to the backend
+ALSO: Site shop.example.test sends the header X-Tenant: a to the backend
+ALSO: Site shop.example.test sends Host: other.internal.test to the backend
+ALSO: Backend secure verifies its servers against a custom CA instead of the system CAs
+ALSO: Backend secure expects the TLS name other.internal.test instead of secure.internal.test

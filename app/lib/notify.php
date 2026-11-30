@@ -178,8 +178,7 @@ final class Notify
         $checks['disk'] = $disk && $disk['pct_used'] > 90 ? ['red', "The disk is {$disk['pct_used']}% full."] : null;
         $drift = array_filter(Live::currentRelease() ? Live::drift() : [], fn($d) => in_array($d['level'], ['red', 'amber'], true) && $d['check'] !== 'loaded');
         $checks['drift'] = $drift ? ['red', implode(' ', array_column($drift, 'message'))] : null;
-        $breaker = (Settings::get('scan', [])['breaker_tripped'] ?? false);
-        $checks['breaker'] = $breaker ? ['red', 'The security scan switched itself to dry-run (circuit breaker). Check the blocks and switch back on the Security page.'] : null;
+        $checks['breaker'] = Blocks::decisionsPaused() ? ['red', 'The security scan paused its AI and behaviour blocks (circuit breaker). Check the blocks on the Security page; it resumes by itself, or when an admin resets it.'] : null;
         foreach (DB::all("SELECT id, name, last_status FROM blocklists WHERE enabled") as $b) {
             $st = json_dec($b['last_status']) ?? [];
             $checks["blocklist:{$b['id']}"] = ($st['level'] ?? '') === 'red' ? ['red', "Blocklist {$b['name']}: " . ($st['message'] ?? 'failing')] : null;

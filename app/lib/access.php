@@ -84,7 +84,7 @@ final class Access
             return [false, 'This link is not valid (any more).', null];
         }
         $cidr = IP::clientCidr($ip);
-        $days = (int)(Settings::get('trust', [])['authorised_days'] ?? 30);
+        $days = (int)(Settings::get('trust', [])['authorised_days'] ?? 7);
         DB::tx(function () use ($l, $cidr, $days) {
             DB::q('UPDATE access_links SET uses = uses + 1, last_used_at = now() WHERE id = ?', [$l['id']]);
             DB::q('INSERT INTO cleared_ips (site_id, ip, link_id, expires_at)
@@ -92,12 +92,15 @@ final class Access
                    ON CONFLICT (scope, ip) DO UPDATE SET link_id = excluded.link_id, expires_at = excluded.expires_at',
                 [$l['site_id'], $cidr, $l['id'], $l['grant_secs'], $l['grant_secs']]);
             if (!IP::isPrivate(explode('/', $cidr)[0])) {
-                DB::q("INSERT INTO trusted_ips (ip, kind, source, last_seen, expires_at)
-                       VALUES (?::cidr, 'authorised', ?, now(), now() + make_interval(days => ?))
+                // authorised on the link's site only (docs/security-hardening.md §5); a global entry stays global
+                DB::q("INSERT INTO trusted_ips (ip, kind, source, last_seen, expires_at, scopes)
+                       VALUES (?::cidr, 'authorised', ?, now(), now() + make_interval(days => ?), ARRAY[?]::text[])
                        ON CONFLICT (ip) DO UPDATE SET last_seen = now(),
                          expires_at = CASE WHEN trusted_ips.kind = 'trusted' THEN trusted_ips.expires_at
-                                           ELSE greatest(trusted_ips.expires_at, excluded.expires_at) END",
-                    [$cidr, 'link:' . $l['id'], $days]);
+                                           ELSE greatest(trusted_ips.expires_at, excluded.expires_at) END,
+                         scopes = CASE WHEN trusted_ips.kind = 'trusted' OR '*' = ANY(trusted_ips.scopes) OR excluded.scopes[1] = ANY(trusted_ips.scopes) THEN trusted_ips.scopes
+                                       ELSE trusted_ips.scopes || excluded.scopes END",
+                    [$cidr, 'link:' . $l['id'], $days, $l['site_id'] ?? 'admin']);
             }
         });
         putenv('PSPM_ACTOR=link:' . $l['label']);

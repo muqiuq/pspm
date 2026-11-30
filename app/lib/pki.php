@@ -80,6 +80,14 @@ final class PKI
         return strtolower((string)openssl_x509_fingerprint($pem, $algo));
     }
 
+    /** The certificate as OpenSSL exports it: one PEM block and nothing around it; null when it does not parse. */
+    public static function canonicalPem(string $pem): ?string
+    {
+        $x = @openssl_x509_read($pem);
+        if (!$x || !openssl_x509_export($x, $out)) return null;
+        return $out;
+    }
+
     public static function info(string $pem): ?array
     {
         $x = @openssl_x509_parse($pem);
@@ -131,14 +139,21 @@ final class PKI
         return $id;
     }
 
-    /** Import a CA certificate, optionally with its key (then PSPM can issue with it). */
+    /**
+     * Import a CA certificate, optionally with its key (then PSPM can issue with it). The same
+     * CA imported again after a delete comes back as the row it was, its certificate records
+     * and revocations included.
+     */
     public static function importCA(string $name, string $certPem, ?string $keyPem, ?string $keyPass, ?string $passphrase): string
     {
         $info = self::info($certPem);
         if (!$info || !$info['is_ca'] || !$info['self_signed']) throw new InvalidArgumentException('This is not a self-signed CA certificate (CA:TRUE).');
         if (strtotime($info['not_after']) < time()) throw new InvalidArgumentException('This CA certificate has expired.');
-        $id = Crypto::uuid();
+        if (str_contains($info['cn'], '|')) throw new InvalidArgumentException('The common name of the CA must not contain "|".');
         $fp = self::fingerprint($certPem);
+        $old = DB::one('SELECT id, deleted_at FROM cas WHERE fingerprint_sha256 = ?', [$fp]);
+        if ($old && !$old['deleted_at']) throw new InvalidArgumentException('This CA is imported already.');
+        $id = $old['id'] ?? Crypto::uuid();
         $wrapped = null;
         if ($keyPem !== null && trim($keyPem) !== '') {
             $key = openssl_pkey_get_private($keyPem, (string)$keyPass);
@@ -149,12 +164,34 @@ final class PKI
             sodium_memzero($plain);
         }
         openssl_x509_export($certPem, $normPem);
-        DB::q('INSERT INTO cas (id, name, cert_pem, fingerprint_sha256, subject_cn, not_after, key_wrapped, trusted, created_by)
-               VALUES (?, ?, ?, ?, ?, ?, ?, true, ?)',
-            [$id, $name, $normPem, $fp, $info['cn'], $info['not_after'], $wrapped, Audit::actor()]);
-        Audit::log('ca.import', "ca:$name", ['fingerprint' => $fp, 'with_key' => $wrapped !== null]);
+        if ($old) {
+            DB::q('UPDATE cas SET name = ?, deleted_at = NULL, trusted = true, key_wrapped = coalesce(?, key_wrapped), created_by = ?, updated_at = now() WHERE id = ?',
+                [$name, $wrapped, Audit::actor(), $id]);
+        } else {
+            DB::q('INSERT INTO cas (id, name, cert_pem, fingerprint_sha256, subject_cn, not_after, key_wrapped, trusted, created_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, true, ?)',
+                [$id, $name, $normPem, $fp, $info['cn'], $info['not_after'], $wrapped, Audit::actor()]);
+        }
+        Audit::log('ca.import', "ca:$name", ['fingerprint' => $fp, 'with_key' => $wrapped !== null, 'restored' => (bool)$old]);
         State::publish('certs');
         return $id;
+    }
+
+    /**
+     * Delete a CA: a soft delete (docs/security-hardening.md §10.3). nginx trusts the CA until the
+     * next apply drops it from the bundle, so until then every certificate it signed is refused
+     * by its issuer name, and its revoked fingerprints stay listed. The rows go once no release
+     * nginx may run lists the CA (SecScan::analyse). The name is free for a new CA at once.
+     * Returns the name, or null when there is no such CA.
+     */
+    public static function deleteCA(string $id): ?string
+    {
+        $ca = DB::one('SELECT id, name FROM cas WHERE id = ? AND deleted_at IS NULL', [$id]);
+        if (!$ca) return null;
+        DB::q("UPDATE cas SET deleted_at = now(), trusted = false, updated_at = now(), name = name || ' (deleted ' || to_char(now(), 'YYYY-MM-DD HH24:MI:SS') || ')' WHERE id = ?", [$id]);
+        Audit::log('ca.delete', 'ca:' . $ca['name']);
+        State::publish('certs');
+        return $ca['name'];
     }
 
     private static function caKey(array $ca, string $passphrase, int $userId): mixed
@@ -175,7 +212,7 @@ final class PKI
      */
     public static function issue(string $caId, string $passphrase, string $cn, int $days, string $label, array $scope, bool $compat, int $userId): array
     {
-        $ca = DB::one('SELECT * FROM cas WHERE id = ?', [$caId]);
+        $ca = DB::one('SELECT * FROM cas WHERE id = ? AND deleted_at IS NULL', [$caId]);
         if (!$ca) throw new InvalidArgumentException('Unknown CA.');
         if (!preg_match('/^[A-Za-z0-9._@+-]{1,64}$/', $cn)) throw new InvalidArgumentException('Subject: user@domain or a domain (letters, digits, . _ @ + -).');
         $caKey = self::caKey($ca, $passphrase, $userId);
@@ -268,6 +305,6 @@ final class PKI
     public static function trustedForRevision(): array
     {
         return array_map(fn($r) => ['id' => $r['id'], 'name' => $r['name'], 'cert_pem' => $r['cert_pem'], 'fingerprint_sha256' => $r['fingerprint_sha256']],
-            DB::all('SELECT id, name, cert_pem, fingerprint_sha256 FROM cas WHERE trusted ORDER BY id'));
+            DB::all('SELECT id, name, cert_pem, fingerprint_sha256 FROM cas WHERE trusted AND deleted_at IS NULL ORDER BY id'));
     }
 }

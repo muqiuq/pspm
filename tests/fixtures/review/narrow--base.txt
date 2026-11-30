@@ -13,3 +13,4 @@ OPENS: site printer.example.test accepts more: lan, cleared
 OPENS: nginx trusts a new CA for client certificates: Staff CA (SHA-256 ab12ab12ab12ab12…)
 OPENS: admin UI reachable by: lan, cert
 OPENS: LAN ranges now include: 192.168.0.0/16, fc00::/7
+ALSO: Site app.example.test: route /old/ redirects to https://www.example.test/new/, which is not a site of this proxy

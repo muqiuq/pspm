@@ -68,10 +68,13 @@ $servers = function (string $conf): array {
 $loc = fn(string $blk) => str_contains($blk, 'location ^~ /.pspm/challenge/ {') && str_contains($blk, 'location = /.pspm/challenge/verify {');
 $as = $servers($rr['files']['sites/app.example.ch.conf']);
 ok($loc($as['443']) && $loc($as['8443']) && $loc($as['8080']), 'challenge: the locations on 443 and on the extra listeners');
-ok(!str_contains($as['80'], '/.pspm/challenge/'), 'challenge: none on a port 80 that only redirects (its explicit route answers a status, before the gate)');
+// the challenge lock can answer on any site and listener (docs/security-hardening.md §1.3), so the locations are everywhere
+ok($loc($as['80']), 'challenge: the locations also on a port 80 that only redirects (the challenge lock answers there too)');
+ok(str_contains($as['80'], 'set $pspm_notraps 1;') && !str_contains($as['443'], 'pspm_notraps'), 'a port 80 that only redirects checks no traps; the TLS server does');
 ok(str_contains($as['443'], 'set $pspm_allow challenge;'), 'challenge: in $pspm_allow');
 ok($loc($rr['files']['sites/printer.example.ch.conf']), 'challenge: on a plain-HTTP site');
-ok(!str_contains($rr['files']['sites/new.example.ch.conf'], '/.pspm/challenge/') && !isset($rr['files']['sites/off.example.ch.conf']), 'challenge: sites without it have none');
+ok($loc($rr['files']['sites/new.example.ch.conf']) && !isset($rr['files']['sites/off.example.ch.conf']), 'challenge: a site without the condition has the locations too (for the lock), a disabled site is not rendered');
+ok(!str_contains($rr['files']['sites/printer.example.ch.conf'], 'pspm_notraps'), 'a plain-HTTP site keeps its traps on port 80 (it serves there)');
 preg_match('#location = /\.pspm/challenge/verify \{(.*?)\n    \}#s', $as['443'], $vm);
 ok(str_contains($vm[1] ?? '', 'set $pspm_signin none;') && str_contains($vm[1] ?? '', 'limit_req zone=pspm_challenge burst=30 nodelay;')
     && str_contains($vm[1] ?? '', 'client_max_body_size 8k;') && str_contains($vm[1] ?? '', 'content_by_lua_file lua/challenge.lua;'), 'challenge: verify is outside the sign-in, rate-limited, small');
@@ -80,11 +83,12 @@ $rdoc = $chFix;
 foreach ($rdoc['sites'] as &$s) if ($s['hosts'][0] === 'printer.example.ch') $s['routes'][] = $route + ['overrides' => ['access' => ['conditions' => ['challenge']]]];
 unset($s);
 $rr2 = (new Renderer(['id' => 8, 'document' => $rdoc], $chFacts))->render();
-ok($loc($rr2['files']['sites/printer.example.ch.conf']) && !str_contains($rr2['files']['sites/app.example.ch.conf'], '/.pspm/challenge/'), 'challenge on one route only: the locations there, and only there');
+ok($loc($rr2['files']['sites/printer.example.ch.conf']) && str_contains($rr2['files']['sites/printer.example.ch.conf'], 'set $pspm_allow challenge;'), 'challenge on one route only: its location has the condition');
 foreach ($rdoc['sites'] as &$s) if ($s['hosts'][0] === 'printer.example.ch') $s['routes'][count($s['routes']) - 1]['action'] = 'status';
 unset($s);
 $rr3 = (new Renderer(['id' => 9, 'document' => $rdoc], $chFacts))->render();
-ok(!str_contains($rr3['files']['sites/printer.example.ch.conf'], '/.pspm/challenge/'), 'challenge on a status route only: none (status answers before the gate)');
+ok($loc($rr3['files']['sites/printer.example.ch.conf']) && substr_count($rr3['files']['sites/printer.example.ch.conf'], 'location ^~ /.pspm/challenge/ {') === 1,
+    'the challenge locations once per server, whatever the routes');
 
 // ---- review: OPENS
 $rv = fn(array $o, array $n) => Review::text($o, $n);

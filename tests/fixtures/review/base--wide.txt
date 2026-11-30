@@ -16,9 +16,7 @@ Changes:
   ~ setting lan_ranges
   ~ setting hsts
 OPENS: site app.example.test answers new host names: new.app.example.test
-OPENS: site app.example.test: route /health is public
 OPENS: site app.example.test listens on new ports: 9000
-OPENS: site shop.example.test: route /beta/ accepts Microsoft sign-in as an alternative
 OPENS: site printer.example.test accepts more: public
 OPENS: site off.example.test enabled
 OPENS: new site partners.app.example.test, reachable by: public, and only after Microsoft sign-in (Partners: any account of the tenant)
@@ -29,3 +27,8 @@ OPENS: new sign-in provider Partners: tenant 22222222-3333-4444-5555-66666666666
 OPENS: admin host name: admin.example.test
 OPENS: admin UI reachable by: lan, cert, public
 OPENS: LAN ranges now include: 203.0.113.0/24
+ALSO: Traffic of shop.example.test goes to backend app (203.0.113.9:443) instead of backend secure ([2001:db8::20]:443)
+ALSO: Traffic of shop.example.test, new route /beta/, goes to backend legacy (203.0.113.30:80)
+ALSO: Site printer.example.test redirects refused requests to https://elsewhere.test/, which is not a site of this proxy
+ALSO: Traffic of app.example.test, shop.example.test, printer.example.test, off.example.test, intranet.example.test, team.example.test and partners.app.example.test goes to 203.0.113.9:443 instead of 203.0.113.5:8080, 203.0.113.6:8080
+ALSO: Backend secure no longer verifies the certificates of its servers

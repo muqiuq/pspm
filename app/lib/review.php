@@ -5,9 +5,11 @@ declare(strict_types=1);
  * What one revision document changes against another, per object (plan §6.3 step 3).
  * Each item: op (add, change, remove), kind (site, backend, setting, trusted_ca,
  * signin_provider), id, name, what (the words install.sh prints), opens (changes that
- * widen access, shown in red by install.sh) and attention (changes that widen no access
- * but send traffic or data elsewhere; docs/mcp-connector.md §7.3, not printed by
- * install.sh). bin/review.php prints it for install.sh; Changes and MCP list the items.
+ * widen access, shown in red by install.sh; per path of a site: the policy nginx's choice
+ * of route gives it, old against new, docs/security-hardening.md §10.4) and attention
+ * (changes that widen no access but send traffic or data elsewhere, or take something
+ * away; docs/mcp-connector.md §7.3; install.sh prints them as ALSO lines).
+ * bin/review.php prints it for install.sh; Changes and MCP list the items.
  */
 final class Review
 {
@@ -32,7 +34,7 @@ final class Review
         return self::run($old, $new)[0];
     }
 
-    /** What install.sh prints (bin/review.php): the changes, then every OPENS line. */
+    /** What install.sh prints (bin/review.php): the changes, every OPENS line, then every attention line as ALSO. */
     public static function text(array $old, array $new): string
     {
         [$items, $silent, $opens] = self::run($old, $new);
@@ -40,7 +42,123 @@ final class Review
         foreach ($items as $i => $it) if (!isset($silent[$i])) $lines[] = self::line($it);
         $out = $lines ? "Changes:\n" . implode("\n", array_map(fn($l) => "  $l", $lines)) . "\n" : "No configuration changes (only facts such as certificates).\n";
         foreach ($opens as $o) $out .= "OPENS: $o\n";
+        foreach ($items as $it) foreach ($it['attention'] as $a) $out .= "ALSO: $a\n";
         return $out;
+    }
+
+    /** The order of width of the sign-in modes: required (conditions and sign-in) < none < alternative (conditions or sign-in). */
+    private const SIGNIN_RANK = ['required' => 0, 'none' => 1, 'alternative' => 2];
+
+    /**
+     * The policy a path gets in a site, as nginx chooses the location: an exact route, else the
+     * longest prefix route; null when no route matches. served: a backend answers (proxy or
+     * acme_proxy; a status or redirect route answers in nginx's rewrite phase, before the gate).
+     * own: the route has access of its own (not the site's).
+     */
+    public static function policyAt(array $site, string $path): ?array
+    {
+        $best = null; $len = -1;
+        foreach ($site['routes'] ?? [] as $r) {
+            foreach ((array)($r['paths'] ?? []) as $p) {
+                if (($r['match'] ?? 'prefix') === 'exact') { if ($p === $path) return self::policyOf($site, $r); continue; }
+                if (str_starts_with($path, $p) && strlen($p) > $len) { $best = $r; $len = strlen($p); }
+            }
+        }
+        return $best === null ? null : self::policyOf($site, $best);
+    }
+
+    private static function policyOf(array $s, array $r): array
+    {
+        $action = $r['action'] ?? 'proxy';
+        $acme = $action === 'acme_proxy';
+        return ['route' => (string)($r['id'] ?? ''), 'paths' => array_values((array)($r['paths'] ?? [])), 'served' => in_array($action, ['proxy', 'acme_proxy'], true),
+            'own' => $acme || isset($r['overrides']['access']),
+            'conditions' => $acme ? ['public'] : array_values((array)($r['overrides']['access']['conditions'] ?? $s['access']['conditions'] ?? [])),
+            'signin' => $acme ? 'none' : (string)($r['overrides']['access']['signin'] ?? ($s['access']['signin']['mode'] ?? 'none'))];
+    }
+
+    /** How $new lets in more than $old, as reason keys (none: nothing wider). */
+    private static function wider(?array $old, array $new): array
+    {
+        if ($old === null || !$old['served']) return ['served'];
+        $r = [];
+        $oc = $old['conditions']; $nc = $new['conditions'];
+        if (!in_array('public', $oc, true)) {
+            if (in_array('public', $nc, true)) $r[] = 'public';
+            else {
+                if (in_array('challenge', $nc, true) && !in_array('challenge', $oc, true)) $r[] = 'challenge';
+                if (array_diff($nc, $oc, ['challenge'])) $r[] = 'more';
+            }
+        }
+        // sign-in as an alternative adds a way in, unless everyone is in already (public); dropping a
+        // required sign-in always takes a check away
+        if ((self::SIGNIN_RANK[$new['signin']] ?? 1) > (self::SIGNIN_RANK[$old['signin']] ?? 1) && !(in_array('public', $nc, true) && $old['signin'] === 'none')) {
+            $r[] = $new['signin'] === 'alternative' ? 'alternative' : 'nosignin';
+        }
+        return $r;
+    }
+
+    /** A policy in words: the conditions, and the sign-in when it adds or takes a way in. */
+    private static function words(array $p): string
+    {
+        $c = self::conditions($p['conditions']);
+        if ($p['signin'] === 'alternative') return "$c, or Microsoft sign-in";
+        if ($p['signin'] === 'required') return "$c, and only after Microsoft sign-in";
+        return $c;
+    }
+
+    /**
+     * OPENS lines for the paths of a site whose effective policy got wider (docs/security-hardening.md
+     * §10.4): nginx's choice of route per path, old against new, for every path either document
+     * names. A new site is compared against its own site policy, so only routes wider than it are
+     * named. A path whose old and new policy both come from routes without access of their own
+     * changed with the site, which has its own line.
+     */
+    private static function pathOpens(int $i, string $name, array $s, ?array $o, callable $open): void
+    {
+        $paths = [];
+        foreach ([$s, $o ?? []] as $x) foreach ($x['routes'] ?? [] as $r) foreach ((array)($r['paths'] ?? []) as $p) $paths[$p] = true;
+        $siteOld = ['route' => '', 'paths' => [], 'served' => true, 'own' => false, 'conditions' => array_values((array)($s['access']['conditions'] ?? [])),
+            'signin' => (string)($s['access']['signin']['mode'] ?? 'none')];
+        $byRoute = [];   // new route id → ['policy', reason → paths]
+        $fallback = [];  // path → [reasons, new policy]: the path lost its own route
+        foreach (array_keys($paths) as $p) {
+            $new = self::policyAt($s, $p);
+            if ($new === null || !$new['served']) continue;
+            $old = $o === null ? $siteOld : self::policyAt($o, $p);
+            if ($old !== null && !$old['own'] && !$new['own']) continue;
+            $reasons = self::wider($old, $new);
+            if (!$reasons) continue;
+            if (in_array($p, $new['paths'], true)) {
+                $byRoute[$new['route']] ??= ['policy' => $new];
+                foreach ($reasons as $k) $byRoute[$new['route']][$k][] = $p;
+            } else {
+                $fallback[$p] = [$reasons, $new];
+            }
+        }
+        $sentence = fn(string $k, array $p) => match ($k) {
+            'served' => 'now reaches a backend, reachable by: ' . self::words($p),
+            'public' => 'is public',
+            'challenge' => 'is open to anyone who solves the browser challenge',
+            'more' => 'accepts more: ' . self::conditions($p['conditions']),
+            'alternative' => 'accepts Microsoft sign-in as an alternative',
+            default => 'without the required sign-in',
+        };
+        foreach ($s['routes'] ?? [] as $r) {
+            $rid = (string)($r['id'] ?? '');
+            if (!isset($byRoute[$rid])) continue;
+            $policy = $byRoute[$rid]['policy'];
+            foreach (['served', 'public', 'challenge', 'more', 'alternative', 'nosignin'] as $k) {
+                if (empty($byRoute[$rid][$k])) continue;
+                $hit = $byRoute[$rid][$k];
+                $where = count($hit) === count($policy['paths']) ? 'route ' . implode(' ', $policy['paths'])
+                    : 'path ' . implode(' ', $hit) . ' of route ' . implode(' ', $policy['paths']);
+                $open($i, "site $name: $where " . $sentence($k, $policy));
+            }
+        }
+        foreach ($fallback as $p => [$reasons, $policy]) {
+            $open($i, "site $name: $p lost its own route and is reachable by: " . self::words($policy));
+        }
     }
 
     /** An item in install.sh's words: "+ site … (reach)", "~ backend …: servers", "- trusted CA …". */
@@ -98,27 +216,7 @@ final class Review
         $os = $byId($old['sites'] ?? []); $ns = $byId($new['sites'] ?? []);
         $conds = fn(array $s) => $s['access']['conditions'] ?? [];
         $op = $byId($old['providers'] ?? []); $np = $byId($new['providers'] ?? []);
-        $routeOpens = function (int $i, string $name, array $s, ?array $o) use ($open): void {
-            $orout = array_column($o['routes'] ?? [], null, 'id');
-            foreach ($s['routes'] ?? [] as $r) {
-                $or = $o === null ? null : ($orout[$r['id']] ?? null);
-                $paths = implode(' ', $r['paths']);
-                $pub = in_array('public', $r['overrides']['access']['conditions'] ?? [], true);
-                if ($pub && (!$or || !in_array('public', $or['overrides']['access']['conditions'] ?? [], true))) $open($i, "site $name: route $paths is public");
-                // the browser challenge on a route that let in neither it nor everyone before (a new route: the site's)
-                $rc = $r['overrides']['access']['conditions'] ?? null;
-                if ($rc !== null && in_array('challenge', $rc, true)) {
-                    $was = $or !== null ? ($or['overrides']['access']['conditions'] ?? $o['access']['conditions'] ?? []) : ($s['access']['conditions'] ?? []);
-                    if (!array_intersect(['challenge', 'public'], $was)) $open($i, "site $name: route $paths is open to anyone who solves the browser challenge");
-                }
-                $rs = $r['overrides']['access']['signin'] ?? null;
-                if ($rs === 'alternative' && ($or['overrides']['access']['signin'] ?? null) !== 'alternative' && ($s['access']['signin']['mode'] ?? 'none') !== 'alternative') {
-                    $open($i, "site $name: route $paths accepts Microsoft sign-in as an alternative");
-                }
-                // "none" only widens a site that requires sign-in (with "alternative" it narrows)
-                if ($rs === 'none' && ($or['overrides']['access']['signin'] ?? null) !== 'none' && ($s['access']['signin']['mode'] ?? 'none') === 'required') $open($i, "site $name: route $paths without the required sign-in");
-            }
-        };
+        $routeOpens = fn(int $i, string $name, array $s, ?array $o) => self::pathOpens($i, $name, $s, $o, $open);
         $siteItem = [];
         foreach ($ns as $id => $s) {
             $name = $s['hosts'][0];
@@ -173,8 +271,20 @@ final class Review
         }
         foreach ($ob as $id => $b) if (!isset($nb[$id])) $add('remove', 'backend', (string)$id, $b['name']);
         $oc = $byId($old['cas'] ?? []); $nc = $byId($new['cas'] ?? []);
-        foreach ($nc as $id => $c) if (!isset($oc[$id])) {
-            $open($add('add', 'trusted_ca', (string)$id, $c['name']), "nginx trusts a new CA for client certificates: {$c['name']} (SHA-256 " . substr($c['fingerprint_sha256'], 0, 16) . '…)');
+        $fp16 = fn(array $c) => substr((string)($c['fingerprint_sha256'] ?? ''), 0, 16) . '…';
+        foreach ($nc as $id => $c) {
+            if (!isset($oc[$id])) {
+                $open($add('add', 'trusted_ca', (string)$id, $c['name']), "nginx trusts a new CA for client certificates: {$c['name']} (SHA-256 " . $fp16($c) . ')');
+                continue;
+            }
+            $o = $oc[$id];
+            if ($o === $c) continue;
+            // the certificate behind a known id is another CA: as much a widening as a new one (docs/security-hardening.md §10.4)
+            $what = array_keys(array_filter(['name' => 1, 'cert_pem' => 1, 'fingerprint_sha256' => 1], fn($_, $k) => ($o[$k] ?? null) !== ($c[$k] ?? null), ARRAY_FILTER_USE_BOTH));
+            $i = $add('change', 'trusted_ca', (string)$id, $c['name'], $what);
+            if (($o['cert_pem'] ?? null) !== ($c['cert_pem'] ?? null) || ($o['fingerprint_sha256'] ?? null) !== ($c['fingerprint_sha256'] ?? null)) {
+                $open($i, "CA {$c['name']} changed: nginx trusts another certificate for client certificates (SHA-256 " . $fp16($o) . ' → ' . $fp16($c) . ')');
+            }
         }
         foreach ($oc as $id => $c) if (!isset($nc[$id])) $add('remove', 'trusted_ca', (string)$id, $c['name']);
         foreach ($np as $id => $p) {
@@ -186,6 +296,7 @@ final class Review
             if ($o === $p) continue;
             $i = $add('change', 'signin_provider', (string)$id, $p['name']);
             if ($o['tenant_id'] !== $p['tenant_id'] || $o['client_id'] !== $p['client_id']) $open($i, "sign-in provider {$p['name']} now uses tenant {$p['tenant_id']}, client {$p['client_id']}");
+            if (($o['signin_host'] ?? '') !== ($p['signin_host'] ?? '')) $open($i, "sign-in provider {$p['name']} answers on {$p['signin_host']} instead of {$o['signin_host']}");
             if (in_array('*', $p['email_domains'], true) && !in_array('*', $o['email_domains'], true) || array_diff($p['email_domains'], $o['email_domains'])) {
                 $open($i, "sign-in provider {$p['name']} accepts more e-mail domains: " . implode(', ', $p['email_domains']));
             }

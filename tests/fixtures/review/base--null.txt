@@ -14,3 +14,14 @@ Changes:
   ~ setting lan_ranges
 OPENS: admin host name: (none: the UI answers by IP to private addresses)
 OPENS: LAN ranges now include: 172.16.0.0/12
+ALSO: Site app.example.test is deleted and no longer answers
+ALSO: Site shop.example.test is deleted and no longer answers
+ALSO: Site printer.example.test is deleted and no longer answers
+ALSO: Site off.example.test is deleted and no longer answers
+ALSO: Site intranet.example.test is deleted and no longer answers
+ALSO: Site team.example.test is deleted and no longer answers
+ALSO: Backend app is deleted
+ALSO: Backend secure is deleted
+ALSO: Backend legacy is deleted
+ALSO: nginx no longer trusts CA Staff CA: its client certificates no longer count as cert
+ALSO: Sign-in provider Example staff is deleted

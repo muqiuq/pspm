@@ -78,6 +78,19 @@ apply_configuration() {
     elif [[ $rc -ne 0 ]]; then
         APPLY_RESULT="the renderer failed (exit $rc, see log)"; error "$APPLY_RESULT"; rm -rf "$rel_dir" "$work"; return 1
     fi
+    # Stored values the checks replaced (docs/security-hardening.md §10.1): the checked value is what
+    # gets rendered. A difference in a field that decides access refuses the apply: the database is
+    # written by the web user, and such a value did not come through the UI.
+    local ndiff
+    ndiff=$(jq '.differences | length' "$output")
+    if (( ndiff > 0 )); then
+        printf '\n  %sCHANGED BY VALIDATION%s: stored values the checks replaced (the checked value is rendered)\n' "$C_YEL" "$C_OFF"
+        jq -r '.differences[] | "    " + .object + " → " + .field + ": " + (.stored | tojson) + " → " + (.checked | tojson) + (if .access then "   [decides access]" else "" end)' "$output" | tee -a "$LOG_FILE"
+        if jq -e 'any(.differences[]; .access)' "$output" >/dev/null && [[ ${ACCEPT_NORMALIZED:-0} != 1 ]]; then
+            APPLY_RESULT="revision $rev_id holds stored values that differ from their checked form in fields that decide access; open and save those objects in the UI, or run with --accept-normalized"
+            error "$APPLY_RESULT"; rm -rf "$rel_dir" "$work"; return 1
+        fi
+    fi
     while IFS= read -r w; do [[ -n $w ]] && warn "$w"; done < <(jq -r '.warnings[]' "$output")
     # Root writes only whitelisted relative paths.
     local p n=0
@@ -109,6 +122,7 @@ apply_configuration() {
     if [[ -n $prev && -z $diff_out && -z $drift && ${CERT_REAPPLY:-0} != 1 ]] && nginx_runs_pspm; then
         rm -rf "$rel_dir"
         APPLY_RESULT="nothing changed; release $prev stays live"
+        APPLIED_REV_ID=$rev_id
         ok "No changes: release $prev (revision $rev_id) is live."
         verify_release "$prev" || warn "The live release does not verify (see above)."
         return 0
@@ -128,8 +142,9 @@ apply_configuration() {
         record_apply "$rev_id" "$rel" "$manifest_sha" dry_run "dry run" "$started"
         rm -rf "$rel_dir"; APPLY_RESULT="dry run"; return 3
     fi
-    # Nothing is live before the first release, so the first apply does not ask.
-    if [[ ${CERT_REAPPLY:-0} != 1 && -n $prev ]] && ! confirm "Apply revision $rev_id?"; then
+    # Nothing is live before the first release, so the first apply does not ask, unless an import
+    # just replaced the configuration (docs/security-hardening.md §10.2).
+    if [[ ${CERT_REAPPLY:-0} != 1 && ( -n $prev || ${IMPORTED:-0} == 1 ) ]] && ! confirm "Apply revision $rev_id?"; then
         rm -rf "$rel_dir"; APPLY_RESULT="cancelled"; warn "Cancelled; nothing changed."; return 3
     fi
 
@@ -204,6 +219,7 @@ apply_configuration() {
     agent_sync "agent sync" || true
     prune_releases
     APPLY_RESULT="revision $rev_id is live as $rel"
+    APPLIED_REV_ID=$rev_id   # the certificate phase re-applies exactly this one (docs/security-hardening.md §10.2)
     ok "Revision $rev_id is live"
     return 0
 }
@@ -321,7 +337,7 @@ review_changes() {
     local old_doc=/dev/null
     [[ -n $prev && -f $NGX/releases/$prev/revision.json ]] && old_doc=$NGX/releases/$prev/revision.json
     runuser -u pspm-render -- php "$app/bin/review.php" "$old_doc" "$rel_dir/revision.json" 2>>"$LOG_FILE" \
-        | tee -a "$LOG_FILE" | sed -e "s/^OPENS/  ${C_RED}OPENS/" -e "s/\$/${C_OFF}/" -e 's/^\([^ ]\)/  \1/'
+        | tee -a "$LOG_FILE" | sed -e "s/^OPENS/  ${C_RED}OPENS/" -e "s/^ALSO/  ${C_YEL}ALSO/" -e "s/\$/${C_OFF}/" -e 's/^\([^ ]\)/  \1/'
     log_raw "----- diff -ru live new"
     log_raw "$diff_out"
     lines=$(wc -l <<<"$diff_out")

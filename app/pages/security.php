@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 $u = Auth::require('viewer');
 $tab = (string)get('tab', 'overview');
-$tabs = ['overview' => 'Overview', 'behaviour' => 'Behaviour', 'traps' => 'Honeypots', 'blocklists' => 'Blocklists', 'trusted' => 'Trusted', 'ailog' => 'AI log', 'verdicts' => 'AI verdicts'];
+$tabs = ['overview' => 'Overview', 'addresses' => 'Addresses', 'behaviour' => 'Behaviour', 'traps' => 'Honeypots', 'blocklists' => 'Blocklists', 'trusted' => 'Trusted', 'ailog' => 'AI log', 'verdicts' => 'AI verdicts'];
 if (!isset($tabs[$tab])) $tab = 'overview';
 $errors = [];
 if (is_post()) {
@@ -20,6 +20,10 @@ if (is_post()) {
             case 'scan_mode':
                 $ai = AI::settings();
                 $ai['mode'] = Validate::enum(post('mode'), ['enforce', 'dry-run', 'collect']) ?? 'enforce';
+                // a box that started with the verifier requirement may not choose enforce without one (docs/security-hardening.md §7.1)
+                if ($ai['mode'] === 'enforce' && !empty($ai['verifier_required']) && !AI::configured('verify')) {
+                    throw new InvalidArgumentException('Enforce needs a verification model on this box: set one under Settings → Models first.');
+                }
                 Settings::set('ai', $ai);
                 // back to enforce: the feedback rule counts AI blocks from now on, and its note goes
                 if ($ai['mode'] === 'enforce') Settings::set('scan', array_replace(Settings::get('scan', []), ['feedback_since' => SecScan::preciseNow(), 'feedback_tripped' => null]));
@@ -27,14 +31,21 @@ if (is_post()) {
                 flash("Scan mode: {$ai['mode']}.");
                 break;
             case 'breaker_reset':
-                Settings::set('scan', array_replace(Settings::get('scan', []), ['breaker_tripped' => false]));
+                Blocks::resetBreakers();
                 Audit::log('scan.breaker_reset');
-                flash('Circuit breaker reset; the scan blocks again.');
+                flash('Circuit breakers reset; every source blocks again.');
                 break;
             case 'unblock':
                 $c = IP::normCidr((string)post('ip')) ?? throw new InvalidArgumentException('Not an address.');
                 Blocks::remove($c, trim((string)post('reason')), post('trust') === '1');
                 flash("$c unblocked" . (post('trust') === '1' ? ' and trusted.' : '.'));
+                break;
+            case 'unlock_key':
+                $ipk = trim((string)post('ip'));
+                if (!IP::valid($ipk)) throw new InvalidArgumentException('Not an address.');
+                if (!State::unlock(IP::clientKey($ipk))) throw new InvalidArgumentException('nginx did not answer; the lock ends by itself.');
+                Audit::log('lock.remove', 'ip:' . IP::clientKey($ipk));
+                flash(IP::clientKey($ipk) . ' unlocked.');
                 break;
             case 'unblock_all':
                 $n = DB::val("SELECT count(*) FROM blocks WHERE source <> 'manual'");
@@ -86,7 +97,14 @@ if (is_post()) {
                 if ($errors) throw new InvalidArgumentException(implode(' ', $errors));
                 $auth = trim((string)post('auth_header'));
                 if ($auth !== '' && !preg_match('/^[A-Za-z0-9-]+: [\x20-\x7e]+$/', $auth)) throw new InvalidArgumentException('Header: "Name: value".');
-                Blocklists::save(Validate::uuid(post('id')), $b, $auth === '' ? (isset($_POST['clear_auth']) ? '' : null) : $auth);
+                $bid = Validate::uuid(post('id'));
+                // the stored header to another URL needs password and code (docs/security-hardening.md §8)
+                $curList = $bid ? array_values(array_filter(Blocklists::all(), fn($x) => $x['id'] === $bid))[0] ?? null : null;
+                if ($curList && $auth === '' && !isset($_POST['clear_auth']) && $curList['auth_header_enc'] && $curList['url'] !== $b['url'] && !Auth::reauthFresh()) {
+                    flash('Sending the stored auth header to another URL needs your password and code first. Nothing was saved.', 'warning');
+                    redirect('/reauth?next=' . rawurlencode('/security?tab=blocklists'));
+                }
+                Blocklists::save($bid, $b, $auth === '' ? (isset($_POST['clear_auth']) ? '' : null) : $auth);
                 flash('Blocklist saved. It is fetched within 15 minutes (or now with "Fetch now").');
                 break;
             case 'blocklist_fetch':
@@ -138,8 +156,16 @@ if ($tab === 'overview'):
             . h(human_secs(max(0, strtotime($lastA['finished_at']) - strtotime($lastA['started_at']))))) : 'never' ?> (every 4 minutes)
           <?php if ($lastA && $lastA['stats']): ?><details class="d-inline"><summary class="d-inline text-muted">details</summary><pre class="small mb-0"><?= h($lastA['stats']) ?></pre></details><?php endif; ?></div>
         <div>AI calls in 24 h: <?= AI::callsToday() ?> / <?= h($ai['daily_cap']) ?></div>
-        <?php if ($scan['breaker_tripped'] ?? false): ?><div class="text-danger mt-1">Circuit breaker tripped <?= h(ago($scan['breaker_at'] ?? null)) ?>: the scan only reports what it would block.</div>
-          <?= $canAdmin ? post_button('/security', 'Reset the breaker', ['action' => 'breaker_reset'], 'btn-outline-danger btn-sm mt-1') : '' ?><?php endif; ?>
+        <?php $ns = State::nginxStatus(); $locks = $ns['loaded']['locks']['count'] ?? null; ?>
+        <div>Challenge locks: <?= $locks === null ? '<span class="text-muted">nginx not asked</span>' : h((string)$locks) ?>
+          <span class="text-muted">(addresses answered with the browser challenge on every site until they solve it; a watch verdict, or a honeypot hit a browser made while following another page)</span>
+          <?php if ($canOp): ?><form method="post" class="d-inline"><?= csrf_field() ?><input type="hidden" name="action" value="unlock_key">
+            <input class="form-control form-control-sm d-inline w-auto" name="ip" placeholder="address"> <button class="btn btn-link btn-sm p-0">Unlock</button></form><?php endif; ?></div>
+        <?php $paused = array_filter(array_map(fn($g) => Blocks::paused($g), array_combine(array_keys(Blocks::BREAKER_GROUPS), array_keys(Blocks::BREAKER_GROUPS))));
+        foreach ($paused as $g => $p): ?>
+          <div class="<?= $g === 'decisions' ? 'text-danger' : 'text-warning-emphasis' ?> mt-1">Circuit breaker: <?= h(Blocks::BREAKER_GROUPS[$g]) ?> paused <?= h(ago($p['at'] ?? null)) ?>,
+            until <?= empty($p['until']) ? 'an admin resets it' : h(fmt_time($p['until'], 'Y-m-d H:i')) ?> (trip <?= (int)($p['trips'] ?? 1) ?>; the other protections go on).</div>
+        <?php endforeach; if ($paused && $canAdmin) echo post_button('/security', 'Reset the breakers', ['action' => 'breaker_reset'], 'btn-outline-danger btn-sm mt-1'); ?>
         <?php if ($canOp): ?><div class="mt-2"><?= post_button('/security', 'Run now', ['action' => 'run_now']) ?></div><?php endif; ?>
         <?php if ($canAdmin): ?>
         <form method="post" class="d-flex gap-1 mt-2"><?= csrf_field() ?><input type="hidden" name="action" value="scan_mode">
@@ -149,9 +175,11 @@ if ($tab === 'overview'):
       <div class="col-lg-8"><div class="card"><div class="card-body small">
         <h2 class="h6">Blocks <span class="text-muted"><?= count($blocks) ?> active in nginx<?= $fw ? ', ' . (int)(($fw['sets']['pspm-block4'] ?? 0) + ($fw['sets']['pspm-block6'] ?? 0)) . ' in the firewall' : '' ?></span></h2>
         <div><?php foreach ($bySource as $s => $n) echo badge('grey', "$s: $n") . ' '; ?></div>
-        <table class="table table-sm mt-2"><thead><tr><th>Address</th><th>Source</th><th>Reason</th><th>Until</th><th></th></tr></thead><tbody>
-        <?php foreach (array_slice($blocks, 0, 100) as $b): ?>
+        <table class="table table-sm mt-2"><thead><tr><th>Address</th><th>Source</th><th>Reason</th><th>Until (nginx)</th><th>Firewall</th><th></th></tr></thead><tbody>
+        <?php foreach (array_slice($blocks, 0, 100) as $b): $fwUntil = $b['firewall'] ? ($b['firewall_until'] ?? $b['expires_at']) : null; ?>
           <tr><td><code><?= h($b['ip']) ?></code></td><td><?= h($b['source']) ?></td><td><?= h($b['reason']) ?></td><td><?= h(fmt_time($b['expires_at'])) ?></td>
+            <td class="small"><?= $fwUntil === null ? '<span class="text-muted">nginx only</span>' : (strtotime($fwUntil) > time() ? 'until ' . h(fmt_time($fwUntil)) : 'ended')
+                . ((int)$b['nginx_hits'] > 0 ? '<div class="text-muted">nginx saw ' . (int)$b['nginx_hits'] . ' requests' . ((int)$b['nginx_attack_hits'] > 0 ? ', ' . (int)$b['nginx_attack_hits'] . ' exploit' : '') . '</div>' : '') ?></td>
             <td class="text-nowrap"><?php if ($canOp): ?><form method="post" class="d-inline"><?= csrf_field() ?><input type="hidden" name="action" value="unblock"><input type="hidden" name="ip" value="<?= h($b['ip']) ?>">
               <input class="form-control form-control-sm d-inline w-auto" name="reason" placeholder="reason"> <button class="btn btn-link btn-sm p-0">Remove</button>
               <button class="btn btn-link btn-sm p-0" name="trust" value="1">Remove and trust</button></form><?php endif; ?></td></tr>
@@ -256,11 +284,19 @@ if ($tab === 'overview'):
       <div><button class="btn btn-primary btn-sm">Save</button></div></form>
     <?php endif; ?>
 <?php elseif ($tab === 'trusted'):
-    $rows = DB::all("SELECT * FROM trusted_ips ORDER BY kind DESC, last_seen DESC LIMIT 500"); ?>
+    $rows = DB::all("SELECT * FROM trusted_ips ORDER BY kind DESC, last_seen DESC LIMIT 500");
+    $siteNames = array_column(DB::all('SELECT id, name FROM sites'), 'name', 'id');
+    $scopeWords = function (string $pg) use ($siteNames): string {
+        $s = array_values(array_filter(explode(',', trim($pg, '{}'))));
+        if (!$s || in_array('*', $s, true)) return 'every site';
+        return implode(', ', array_map(fn($x) => $siteNames[$x] ?? ($x === 'admin' ? 'the admin UI' : $x), $s));
+    }; ?>
     <p class="small text-muted"><strong>Trusted</strong> (by an admin): never blocked automatically, every port open in the firewall.
-      <strong>Authorised</strong> (certificate, access link, sign-in): never blocked automatically, web ports only; expires after <?= (int)(Settings::get('trust', [])['authorised_days'] ?? 30) ?> days without a new authorisation.</p>
-    <table class="table table-sm small"><thead><tr><th>Address</th><th>Kind</th><th>Source</th><th>Last seen</th><th>Note</th><th></th></tr></thead><tbody>
-    <?php foreach ($rows as $r): ?><tr><td><code><?= h($r['ip']) ?></code></td><td><?= h($r['kind']) ?></td><td><?= h(preg_replace('/^(cert:[0-9a-f]{8})[0-9a-f]+$/', '$1…', $r['source'])) ?></td>
+      <strong>Authorised</strong> (certificate, access link, sign-in): web ports only, and only on the sites the authorisation happened on; elsewhere the address is
+      judged like any other, but blocked in nginx only, never at the firewall. Expires after <?= (int)(Settings::get('trust', [])['authorised_days'] ?? 7) ?> days without a new authorisation.</p>
+    <table class="table table-sm small"><thead><tr><th>Address</th><th>Kind</th><th>On</th><th>Source</th><th>Last seen</th><th>Note</th><th></th></tr></thead><tbody>
+    <?php foreach ($rows as $r): ?><tr><td><code><?= h($r['ip']) ?></code></td><td><?= h($r['kind']) ?></td><td><?= h($r['kind'] === 'trusted' ? 'every site, every port' : $scopeWords((string)$r['scopes'])) ?></td>
+      <td><?= h(preg_replace('/^(cert:[0-9a-f]{8})[0-9a-f]+$/', '$1…', $r['source'])) ?></td>
       <td><?= h(ago($r['last_seen'])) ?></td><td><?= h($r['note']) ?></td><td><?= $canOp ? post_button('/security?tab=trusted', 'Remove', ['action' => 'trust_remove', 'ip' => $r['ip']], 'btn-link btn-sm p-0') : '' ?></td></tr><?php endforeach; ?>
     </tbody></table>
     <?php if ($canOp): ?><form method="post" class="row g-2 col-xl-6"><?= csrf_field() ?><input type="hidden" name="action" value="trust_add">
@@ -304,7 +340,15 @@ if ($tab === 'overview'):
     <?php $agree = DB::one("SELECT count(*) FILTER (WHERE verify_verdict IS NOT NULL) AS asked,
                                    count(*) FILTER (WHERE verify_verdict IN ('block', 'attack')) AS agreed
                             FROM ai_verdicts WHERE kind IN ('verdict', 'behaviour') AND created_at > now() - interval '7 days'"); ?>
+    <?php $prec = Blocks::precision(30); $pctOf = fn(?float $x) => $x === null ? '—' : (int)round(100 * $x) . ' %'; ?>
+    <?php if ($prec['sources'] || $prec['models']): ?>
+    <table class="table table-sm small mb-3"><thead><tr><th>Blocks in 30 days, by source and by model</th><th>Blocks</th><th>Removed by an admin</th><th>Share</th></tr></thead><tbody>
+    <?php foreach ($prec['sources'] as $s => $x): ?><tr><td>source <?= h($s) ?></td><td><?= h($x['blocks']) ?></td><td><?= h($x['removed']) ?></td><td><?= h($pctOf($x['share'])) ?></td></tr><?php endforeach; ?>
+    <?php foreach ($prec['models'] as $m => $x): ?><tr><td>model <?= h($m) ?></td><td><?= h($x['blocks']) ?></td><td><?= h($x['removed']) ?></td><td><?= h($pctOf($x['share'])) ?></td></tr><?php endforeach; ?>
+    </tbody></table>
+    <?php endif; ?>
     <p class="small">AI blocks in 7 days: <?= h($aiBlocks) ?>, removed by an admin since: <?= $removed ? badge($removed * 5 > max(1, $aiBlocks) ? 'amber' : 'grey', (string)$removed) : '0' ?>.
+      A removed block counts as a wrong one (docs/security-hardening.md §9); <code>bin/ai-replay.php</code> replays stored requests against any model and scores them.
       <?php if ((int)$agree['asked']): ?>The verification model agreed on <?= h($agree['agreed']) ?> of <?= h($agree['asked']) ?> blocks in 7 days.<?php endif; ?></p>
     <div class="small mb-2">Show the last <?php foreach ([10, 50, 200] as $k): ?><a class="<?= $k === $n ? 'fw-bold' : '' ?>" href="/security?tab=ailog&amp;n=<?= $k ?>"><?= $k ?></a> <?php endforeach; ?>calls</div>
     <table class="table table-sm small align-middle"><thead><tr><th>When</th><th>Purpose</th><th>Model</th><th>Result</th><th>Duration</th><th>Tokens</th><th>Cost</th></tr></thead><tbody>
@@ -341,6 +385,152 @@ if ($tab === 'overview'):
     <?php endforeach; ?>
     <?php if (!$calls): ?><tr><td colspan="7" class="text-muted">No AI calls yet<?= AI::configured() ? '.' : ': set a main model under Settings → Models.' ?></td></tr><?php endif; ?>
     </tbody></table>
+<?php elseif ($tab === 'addresses'):
+    // address statistics and the record of one address (docs/security-hardening.md §11.3)
+    $fig = Addresses::figures(30);
+    $q = trim((string)get('q'));
+    $cidr = $q !== '' ? Addresses::normalise($q) : null;
+    $rec = $cidr !== null ? Addresses::record($cidr) : null;
+    $sort = in_array(get('sort'), ['hits', 'until', 'newest'], true) ? (string)get('sort') : 'hits';
+    $lists = Addresses::lists($sort);
+    $siteNames = array_column(DB::all('SELECT id, name FROM sites'), 'name', 'id');
+    $colors = ['ai' => '#0d6efd', 'trap' => '#dc3545', 'behaviour' => '#fd7e14', 'unknown-host' => '#6f42c1', 'persist' => '#842029', 'manual' => '#6c757d', 'login' => '#20c997'];
+    $color = fn(string $s) => $colors[$s] ?? '#adb5bd';
+    $maxDay = max(1, ...array_values(array_map('array_sum', $fig['per_day'])));   // a list: string keys would be named arguments
+    $here = '/security?tab=addresses' . ($q !== '' ? '&q=' . rawurlencode($q) : '');
+    $fwWords = function (array $b): string {
+        if (!$b['firewall']) return 'nginx only';
+        if ($b['firewall_until'] === null) return 'firewall for the whole block';
+        return strtotime($b['firewall_until']) > time() ? 'firewall until ' . fmt_time($b['firewall_until']) : 'firewall phase over since ' . fmt_time($b['firewall_until']);
+    };
+    $pct = fn(?float $x) => $x === null ? '—' : (int)round(100 * $x) . ' %'; ?>
+    <style>.pspm-bars{display:flex;align-items:flex-end;gap:2px;height:72px}.pspm-bars>div{flex:1;display:flex;flex-direction:column-reverse;min-width:4px}.pspm-bars span{display:block}
+      .pspm-hours{display:flex;align-items:flex-end;gap:1px;height:40px}.pspm-hours>div{flex:1;background:#adb5bd;min-width:1px}.pspm-hours>div.d{background:#dc3545}</style>
+    <form class="d-flex gap-2 mb-3" method="get"><input type="hidden" name="tab" value="addresses">
+      <input class="form-control form-control-sm" name="q" value="<?= h($q) ?>" placeholder="address or network, e.g. 203.0.113.9 or 2001:db8::/48" style="max-width:28rem">
+      <button class="btn btn-sm btn-primary">Look up</button></form>
+    <?php if ($q !== '' && $cidr === null): ?><div class="alert alert-warning py-1 small">Not an address or network.</div><?php endif; ?>
+    <?php if ($rec): $r = $rec; ?>
+    <div class="card mb-3"><div class="card-body small">
+      <h2 class="h6 d-flex flex-wrap align-items-center gap-2"><code><?= h($r['cidr']) ?></code>
+        <?= $r['never_blocked'] ? badge('grey', 'never blocked (private range)') : '' ?>
+        <?= $r['trust_level'] ? badge('green', $r['trust_level']) : '' ?>
+        <?= $r['blocks'] ? badge('red', count($r['blocks']) === 1 ? 'blocked' : count($r['blocks']) . ' blocks') : '' ?>
+        <?= $r['banned'] ? badge('amber', 'login ban') : '' ?>
+        <?= $r['cleared'] ? badge('green', 'cleared') : '' ?>
+        <?= $r['is_network'] ? badge('grey', 'network: the records of every address in it') : '' ?></h2>
+      <div class="text-muted">First seen <?= $r['first_seen'] ? h(fmt_time($r['first_seen'])) : '—' ?> · last seen <?= $r['last_seen'] ? h(fmt_time($r['last_seen'])) : '—' ?>
+        · <?= h($r['activity']['totals']['req']) ?> requests in 30 days (<?= h($r['activity']['totals']['denied']) ?> refused, <?= h($r['activity']['totals']['s404']) ?> not found,
+        <?= h($r['activity']['totals']['exploits']) ?> exploit-shaped, <?= h($r['activity']['totals']['xs_req']) ?> caused by other pages)
+        <?= $r['trap_hits'] ? '· ' . h($r['trap_hits']) . ' honeypot hits' : '' ?><?= $r['login_failures']['count'] ? ' · ' . h($r['login_failures']['count']) . ' failed sign-ins' : '' ?></div>
+      <?php if ($canOp && !$r['never_blocked']): ?>
+      <div class="d-flex flex-wrap gap-2 mt-2 align-items-center">
+        <?php if ($r['blocks']): ?><?= post_button($here, 'Unblock', ['action' => 'unblock', 'ip' => $r['cidr']], 'btn-outline-secondary btn-sm') ?><?php else: ?>
+        <form method="post" action="/access" class="d-flex gap-1"><?= csrf_field() ?><input type="hidden" name="action" value="block"><input type="hidden" name="ip" value="<?= h($r['cidr']) ?>">
+          <select class="form-select form-select-sm" name="days" style="width:auto"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="30">30 days</option><option value="365">1 year</option></select>
+          <input class="form-control form-control-sm" name="reason" placeholder="reason" style="max-width:14rem"><button class="btn btn-outline-danger btn-sm">Block</button></form><?php endif; ?>
+        <?php if ($r['trust_level'] !== 'trusted'): ?><?= post_button($here, 'Trust', ['action' => 'trust_add', 'ip' => $r['cidr'], 'note' => 'from the address record'], 'btn-outline-secondary btn-sm') ?><?php endif; ?>
+        <a class="btn btn-outline-secondary btn-sm" href="/access">Clear for a site…</a>
+      </div><?php endif; ?>
+      <div class="row g-3 mt-1">
+        <div class="col-lg-6">
+          <?php if ($r['trust']): ?><h3 class="h6 mt-2">Trust</h3><ul class="mb-1"><?php foreach ($r['trust'] as $t): $sc = array_values(array_filter(explode(',', trim((string)$t['scopes'], '{}')))); ?>
+            <li><code><?= h($t['ip']) ?></code> <?= h($t['kind']) ?>, <?= h($t['kind'] === 'trusted' || !$sc || in_array('*', $sc, true) ? 'every site' : implode(', ', array_map(fn($x) => $siteNames[$x] ?? ($x === 'admin' ? 'the admin UI' : $x), $sc))) ?>
+              (<?= h(preg_replace('/^(cert:[0-9a-f]{8})[0-9a-f]+$/', '$1…', $t['source'])) ?>)<?= $t['expires_at'] ? ', until ' . h(fmt_time($t['expires_at'])) : '' ?><?= $t['note'] ? ' — ' . h($t['note']) : '' ?></li><?php endforeach; ?></ul><?php endif; ?>
+          <?php if ($r['cleared']): ?><h3 class="h6 mt-2">Cleared</h3><ul class="mb-1"><?php foreach ($r['cleared'] as $c): ?>
+            <li><code><?= h($c['ip']) ?></code> for <?= h($c['scope'] === 'admin' ? 'the admin UI' : ($c['site'] ?? $c['scope'])) ?><?= $c['link'] ? ' (link ' . h($c['link']) . ')' : '' ?><?= $c['expires_at'] ? ', until ' . h(fmt_time($c['expires_at'])) : ', permanent' ?></li><?php endforeach; ?></ul><?php endif; ?>
+          <?php if ($r['banned']): ?><h3 class="h6 mt-2">Login bans</h3><ul class="mb-1"><?php foreach ($r['banned'] as $b): ?>
+            <li><code><?= h($b['ip']) ?></code> until <?= h(fmt_time($b['expires_at'])) ?>: <?= h($b['reason']) ?></li><?php endforeach; ?></ul><?php endif; ?>
+          <?php if ($r['blocks']): ?><h3 class="h6 mt-2">Blocked now</h3><ul class="mb-1"><?php foreach ($r['blocks'] as $b): ?>
+            <li><code><?= h($b['ip']) ?></code> by <?= h($b['source']) ?> until <?= h(fmt_time($b['expires_at'])) ?>, <?= h($fwWords($b)) ?><?= (int)$b['nginx_hits'] ? '; nginx saw ' . h($b['nginx_hits']) . ' requests since the firewall phase' . ((int)$b['nginx_attack_hits'] ? ', ' . h($b['nginx_attack_hits']) . ' exploit-shaped' : '') . ($b['nginx_last_at'] ? ', last ' . h(ago($b['nginx_last_at'])) : '') : '' ?>
+              <div class="text-muted"><?= h($b['reason']) ?></div></li><?php endforeach; ?></ul><?php endif; ?>
+          <h3 class="h6 mt-2">Block history<?= $r['rearms'] ? ' · ' . h($r['rearms']) . ' re-arms' : '' ?></h3>
+          <?php if ($r['history']): ?><table class="table table-sm mb-1"><thead><tr><th>When</th><th>Source</th><th>Step</th><th>Length</th><th>Reason</th><th>Removed</th></tr></thead><tbody>
+            <?php foreach ($r['history'] as $hh): ?><tr><td class="text-nowrap"><?= h(fmt_time($hh['created_at'])) ?></td><td><?= h($hh['source']) ?><?= $hh['ip'] !== $r['cidr'] ? ' <code>' . h($hh['ip']) . '</code>' : '' ?></td>
+              <td><?= h($hh['step']) ?></td><td><?= h(human_secs((int)$hh['duration_secs'])) ?></td><td><?= h($hh['reason']) ?></td>
+              <td><?= $hh['removed_at'] ? h(fmt_time($hh['removed_at'])) . ' by ' . h($hh['removed_by']) . ($hh['removed_reason'] ? ': ' . h($hh['removed_reason']) : '') : '' ?></td></tr><?php endforeach; ?></tbody></table>
+          <?php else: ?><div class="text-muted">never blocked</div><?php endif; ?>
+          <?php if ($r['verdicts']): ?><h3 class="h6 mt-2">AI verdicts</h3><table class="table table-sm mb-1"><thead><tr><th>When</th><th>Kind</th><th>Verdict</th><th>Verifier</th><th>Outcome</th><th>Reason</th></tr></thead><tbody>
+            <?php foreach ($r['verdicts'] as $v): ?><tr><td class="text-nowrap"><?= h(fmt_time($v['created_at'])) ?></td><td><?= h($v['kind']) ?></td>
+              <td><?= h($v['verdict']) ?><?= $v['confidence'] !== null ? ' ' . h(round((float)$v['confidence'], 2)) : '' ?></td>
+              <td><?= $v['verify_verdict'] ? h($v['verify_verdict']) . ($v['verify_confidence'] !== null ? ' ' . h(round((float)$v['verify_confidence'], 2)) : '') : '' ?></td>
+              <td><?= h($v['outcome']) ?></td><td><?= h($v['reason']) ?></td></tr><?php endforeach; ?></tbody></table><?php endif; ?>
+          <?php if ($r['findings']): ?><h3 class="h6 mt-2">Behaviour findings</h3><table class="table table-sm mb-1"><thead><tr><th>When</th><th>Pattern</th><th>Class</th><th>Risk</th><th>Status</th><th>Note</th></tr></thead><tbody>
+            <?php foreach ($r['findings'] as $f): ?><tr><td class="text-nowrap"><?= h(fmt_time($f['created_at'])) ?></td><td><?= h($f['pattern']) ?></td><td><?= h($f['class']) ?></td><td><?= h($f['risk']) ?></td>
+              <td><?= h($f['status']) ?><?= $f['acted_by'] ? ' by ' . h($f['acted_by']) : '' ?></td><td><?= h($f['note']) ?></td></tr><?php endforeach; ?></tbody></table><?php endif; ?>
+        </div>
+        <div class="col-lg-6">
+          <h3 class="h6 mt-2">Activity, 30 days<?= $r['is_network'] ? ' (' . h($r['activity']['addresses']) . ' addresses)' : '' ?></h3>
+          <?php if ($r['activity']['hours']): $maxH = max(1, ...array_column($r['activity']['hours'], 'req')); ?>
+          <div class="pspm-hours" title="requests per hour; red: mostly refused"><?php foreach ($r['activity']['hours'] as $hh): ?>
+            <div class="<?= $hh['denied'] * 2 > $hh['req'] ? 'd' : '' ?>" style="height:<?= max(2, (int)round(40 * $hh['req'] / $maxH)) ?>px" title="<?= h(fmt_time($hh['hour'])) ?>: <?= h($hh['req']) ?> requests, <?= h($hh['denied']) ?> refused, <?= h($hh['s404']) ?> not found"></div><?php endforeach; ?></div>
+          <div class="text-muted"><?= count($r['activity']['hours']) ?> active hours, <?= h($r['activity']['first_at'] ? fmt_time($r['activity']['first_at']) : '') ?> – <?= h($r['activity']['last_at'] ? fmt_time($r['activity']['last_at']) : '') ?></div>
+          <?php else: ?><div class="text-muted">no requests in 30 days</div><?php endif; ?>
+          <?php if ($r['activity']['outcomes']): ?><div class="mt-2"><strong>Outcomes:</strong> <?php foreach ($r['activity']['outcomes'] as $k => $n) echo '<code>' . h($k) . '</code> ' . h($n) . ' '; ?></div><?php endif; ?>
+          <?php if ($r['activity']['tags']): ?><div><strong>Exploit tags:</strong> <?php foreach ($r['activity']['tags'] as $k => $n) echo badge('amber', "$k $n") . ' '; ?></div><?php endif; ?>
+          <?php if ($r['activity']['sites']): ?><div><strong>Sites:</strong> <?= h(implode(', ', array_map(fn($s) => $siteNames[$s] ?? $s, $r['activity']['sites']))) ?></div><?php endif; ?>
+          <?php if ($r['activity']['paths']): ?><div class="mt-2"><strong>Paths</strong> (outsider-written)<ul class="mb-1"><?php foreach ($r['activity']['paths'] as $p => $n): ?><li><code><?= h($p) ?></code> <?= h($n) ?></li><?php endforeach; ?></ul></div><?php endif; ?>
+          <?php if ($r['activity']['user_agents']): ?><div><strong>User agents</strong> (outsider-written)<ul class="mb-1"><?php foreach ($r['activity']['user_agents'] as $ua => $n): ?><li><code><?= h($ua) ?></code> <?= h($n) ?></li><?php endforeach; ?></ul></div><?php endif; ?>
+          <?php if ($r['refused_paths']): ?><div class="mt-2"><strong>Refused paths</strong> (30 days; honeypots marked)<ul class="mb-1"><?php foreach ($r['refused_paths'] as $p): ?>
+            <li><code><?= h($p['host'] . $p['path']) ?></code> <?= h($p['refused']) ?> refused, last <?= h($p['day']) ?><?= $p['trap'] ? ' ' . badge('red', 'honeypot') : '' ?></li><?php endforeach; ?></ul></div><?php endif; ?>
+          <?php if ($r['login_failures']['count']): ?><div class="mt-2"><strong>Failed sign-ins:</strong> <?= h($r['login_failures']['count']) ?>, last <?= h(fmt_time($r['login_failures']['last_at'])) ?></div><?php endif; ?>
+        </div>
+      </div>
+    </div></div>
+    <?php endif; ?>
+    <div class="row g-3">
+      <div class="col-lg-4"><div class="card h-100"><div class="card-body small">
+        <h2 class="h6">Blocked now</h2>
+        <div class="display-6"><?= h($fig['blocked_now']['total']) ?></div>
+        <div><?= h($fig['blocked_now']['firewall']) ?> in the firewall phase (dropped on every port) · <?= h($fig['blocked_now']['nginx_phase']) ?> in the nginx phase · <?= h($fig['blocked_now']['nginx_only']) ?> nginx only</div>
+        <div class="mt-1"><strong>Persistent:</strong> <?= h($fig['blocked_now']['persistent']) ?> kept sending in their nginx phase, <?= h($fig['blocked_now']['attacking']) ?> with exploit-shaped requests;
+          <?= h($fig['rearmed']) ?> re-armed in 30 days (the firewall back, the block stepped up).</div>
+        <div class="mt-1"><strong>Repeat offenders:</strong> <?= h($fig['repeat_offenders']) ?> addresses with two or more automatic blocks in 180 days (their next block is 90 days).</div>
+        <div class="mt-1"><strong>Trust:</strong> <?= h($fig['trust']['trusted']) ?> trusted, <?= h($fig['trust']['authorised']) ?> authorised everywhere, <?= h($fig['trust']['scoped']) ?> on some sites;
+          <?= h($fig['cleared']) ?> cleared; <?= h($fig['banned']) ?> login bans.</div>
+      </div></div></div>
+      <div class="col-lg-4"><div class="card h-100"><div class="card-body small">
+        <h2 class="h6">Blocks placed per day, 30 days</h2>
+        <div class="pspm-bars"><?php foreach ($fig['per_day'] as $day => $srcs): ?><div title="<?= h($day) ?>: <?= h(array_sum($srcs)) ?><?php foreach ($srcs as $s => $n) echo ' · ' . h("$s $n"); ?>">
+          <?php foreach ($srcs as $s => $n): ?><span style="height:<?= max(1, (int)round(72 * $n / $maxDay)) ?>px;background:<?= h($color($s)) ?>"></span><?php endforeach; ?></div><?php endforeach; ?></div>
+        <div class="mt-1"><?php foreach ($colors as $s => $c): ?><span class="me-2"><span style="display:inline-block;width:.7em;height:.7em;background:<?= h($c) ?>"></span> <?= h($s) ?></span><?php endforeach; ?></div>
+        <h2 class="h6 mt-3">Re-offence after a block</h2>
+        <table class="table table-sm mb-1"><thead><tr><th>Step</th><th>Expired</th><th>Blocked again within 30 days</th></tr></thead><tbody>
+          <?php foreach ($fig['reoffence'] as $step => $x): ?><tr><td><?= h($step) ?> (<?= h(human_secs(Blocks::DURATIONS[$step - 1])) ?>)</td><td><?= h($x['expired']) ?></td><td><?= h($x['again']) ?> (<?= h($pct($x['rate'])) ?>)</td></tr><?php endforeach; ?></tbody></table>
+        <div class="text-muted">Automatic blocks that ended between 180 and 30 days ago, so every 30-day window is complete. This is the number that says whether 1, 7 and 90 days are right.</div>
+      </div></div></div>
+      <div class="col-lg-4"><div class="card h-100"><div class="card-body small">
+        <h2 class="h6">Removed by admins, 30 days</h2>
+        <table class="table table-sm mb-1"><thead><tr><th>Source</th><th>Blocks</th><th>Removed</th><th>Share</th></tr></thead><tbody>
+          <?php foreach ($fig['precision']['sources'] as $s => $x): ?><tr><td><?= h($s) ?></td><td><?= h($x['blocks']) ?></td><td><?= h($x['removed']) ?></td><td><?= h($pct($x['share'])) ?></td></tr><?php endforeach; ?>
+          <?php if (!$fig['precision']['sources']): ?><tr><td colspan="4" class="text-muted">no blocks in 30 days</td></tr><?php endif; ?></tbody></table>
+        <?php if ($fig['precision']['models']): ?><table class="table table-sm mb-1"><thead><tr><th>Model</th><th>Blocks</th><th>Removed</th><th>Share</th></tr></thead><tbody>
+          <?php foreach ($fig['precision']['models'] as $m => $x): ?><tr><td><?= h($m) ?></td><td><?= h($x['blocks']) ?></td><td><?= h($x['removed']) ?></td><td><?= h($pct($x['share'])) ?></td></tr><?php endforeach; ?></tbody></table><?php endif; ?>
+        <div class="text-muted">A removed block counts as a wrong one. The AI switches itself to dry-run above <?= (int)(100 * SecScan::FEEDBACK_SHARE) ?> % in 7 days.
+          <code>bin/ai-replay.php</code> on the box replays stored requests against any model and scores them.</div>
+        <?php if ($fig['networks']): ?><h2 class="h6 mt-3">Networks with several blocked addresses, 30 days</h2>
+          <ul class="mb-0"><?php foreach ($fig['networks'] as $n): ?><li><a href="/security?tab=addresses&amp;q=<?= h(rawurlencode($n['net'])) ?>"><code><?= h($n['net']) ?></code></a> <?= h($n['addresses']) ?> addresses</li><?php endforeach; ?></ul><?php endif; ?>
+      </div></div></div>
+    </div>
+    <h2 class="h6 mt-4">Blocked now
+      <small class="text-muted fw-normal">sort by <?php foreach (['hits' => 'requests while blocked', 'until' => 'expiry', 'newest' => 'newest'] as $k => $l): ?><?= $sort === $k ? '<strong>' . h($l) . '</strong>' : '<a href="/security?tab=addresses&amp;sort=' . h($k) . '">' . h($l) . '</a>' ?> <?php endforeach; ?></small></h2>
+    <table class="table table-sm small"><thead><tr><th>Address</th><th>Source</th><th>Reason</th><th>Until (nginx)</th><th>Firewall</th><th>Seen while blocked</th></tr></thead><tbody>
+      <?php foreach ($lists['blocked'] as $b): ?><tr><td><a href="/security?tab=addresses&amp;q=<?= h(rawurlencode($b['ip'])) ?>"><code><?= h($b['ip']) ?></code></a></td><td><?= h($b['source']) ?></td><td><?= h($b['reason']) ?></td>
+        <td class="text-nowrap"><?= h(fmt_time($b['expires_at'])) ?></td><td><?= h($fwWords($b)) ?></td>
+        <td><?= (int)$b['nginx_hits'] ? h($b['nginx_hits']) . ' requests' . ((int)$b['nginx_attack_hits'] ? ', ' . h($b['nginx_attack_hits']) . ' exploit-shaped' : '') . ($b['nginx_last_at'] ? ', last ' . h(ago($b['nginx_last_at'])) : '') : '' ?></td></tr><?php endforeach; ?>
+      <?php if (!$lists['blocked']): ?><tr><td colspan="6" class="text-muted">No blocks.</td></tr><?php endif; ?></tbody></table>
+    <div class="row g-3">
+      <div class="col-lg-6"><h2 class="h6 mt-3">Repeat offenders, 180 days</h2>
+        <table class="table table-sm small"><thead><tr><th>Address</th><th>Blocks</th><th>Sources</th><th>Longest</th><th>Last</th></tr></thead><tbody>
+        <?php foreach ($lists['repeat'] as $x): ?><tr><td><a href="/security?tab=addresses&amp;q=<?= h(rawurlencode($x['ip'])) ?>"><code><?= h($x['ip']) ?></code></a></td><td><?= h($x['n']) ?></td><td><?= h($x['sources']) ?></td>
+          <td><?= h(human_secs((int)$x['longest'])) ?></td><td class="text-nowrap"><?= h(fmt_time($x['last_at'])) ?></td></tr><?php endforeach; ?>
+        <?php if (!$lists['repeat']): ?><tr><td colspan="5" class="text-muted">None.</td></tr><?php endif; ?></tbody></table></div>
+      <div class="col-lg-6"><h2 class="h6 mt-3">Last removals</h2>
+        <table class="table table-sm small"><thead><tr><th>Address</th><th>Source</th><th>Removed</th><th>By</th><th>Why</th></tr></thead><tbody>
+        <?php foreach ($lists['removals'] as $x): ?><tr><td><a href="/security?tab=addresses&amp;q=<?= h(rawurlencode($x['ip'])) ?>"><code><?= h($x['ip']) ?></code></a></td><td><?= h($x['source']) ?></td>
+          <td class="text-nowrap"><?= h(fmt_time($x['removed_at'])) ?></td><td><?= h($x['removed_by']) ?></td><td><?= h($x['removed_reason']) ?></td></tr><?php endforeach; ?>
+        <?php if (!$lists['removals']): ?><tr><td colspan="5" class="text-muted">None.</td></tr><?php endif; ?></tbody></table></div>
+    </div>
 <?php else:
     $rows = DB::all('SELECT * FROM ai_verdicts ORDER BY id DESC LIMIT 200'); ?>
     <table class="table table-sm small"><thead><tr><th>When</th><th>Kind</th><th>Subject</th><th>Verdict</th><th>Confidence</th><th>Reason</th><th>Outcome</th><th>Evidence sent</th></tr></thead><tbody>

@@ -12,8 +12,13 @@ sudo /opt/pspm/install.sh update     # deploy new code (fast-forward pull), then
 
 What a run does with the configuration:
 
-1. renders it into a new release directory,
-2. shows the changes; those that **open** access are marked,
+1. renders it into a new release directory, from the **checked** values: a stored value the
+   checks replaced is listed under `CHANGED BY VALIDATION`, and one in a field that decides
+   access refuses the apply until the object is saved again in the UI,
+2. shows the changes; those that **open** access are marked `OPENS`, per site and per path
+   (a route that gained a path or a condition, a restricted route removed, a required
+   sign-in dropped, a changed CA); what sends traffic elsewhere or takes something away
+   follows as `ALSO`,
 3. tests it with `nginx -t`,
 4. switches atomically and reloads nginx,
 5. checks that nginx serves it, every TLS name presents its certificate and the UI answers,

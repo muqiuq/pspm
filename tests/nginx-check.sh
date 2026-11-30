@@ -6,6 +6,7 @@ rm -rf "$rel"; mkdir -p "$rel"
 php /src/tests/render-fixture.php "$rel"
 cp -r /src/nginx/static "$rel/static"
 cp -r /src/lua "$rel/lua"
+(cd /src && luajit tests/lua-check.lua) || { echo "lua checks failed"; exit 1; }
 mkcert() { mkdir -p "$(dirname "$1")"; openssl req -x509 -newkey rsa:2048 -nodes -subj "/CN=$3" -days 2 -keyout "$2" -out "$1" >/dev/null 2>&1; }
 mkcert /etc/letsencrypt/live/pspm-app-example-ch/fullchain.pem /etc/letsencrypt/live/pspm-app-example-ch/privkey.pem app.example.ch
 mkcert /etc/letsencrypt/live/pspm-admin/fullchain.pem /etc/letsencrypt/live/pspm-admin/privkey.pem proxy.example.ch
@@ -57,6 +58,9 @@ l=$(hdr '/site2' location); [[ $l == "/site2/" ]] && ok "/site2 redirects too: p
 st() { pr -o /dev/null -w '%{http_code}' "http://printer.example.ch$1"; }
 c=$(st /site1abc); [[ $c == 403 ]] && ok "/site1abc is not taken: the site's route, with the site's access (403)" || bad "/site1abc: $c"
 c=$(st /site3/x); [[ $c == 403 ]] && ok "/site3/ without an access of its own: the site's (403)" || bad "/site3/x: $c"
+# a backend's X-Accel-Redirect lands in another route: that route's policy applies (docs/security-hardening.md §2)
+c=$(st /site1/accel-protected); [[ $c == 403 ]] && ok "X-Accel-Redirect from a public route into a protected one is refused (403)" || bad "X-Accel-Redirect to /site3/x: $c"
+j=$(get '/site1/accel-public'); jq -e '.uri == "/" and .prefix == "/site2"' <<<"$j" >/dev/null && ok "X-Accel-Redirect into a public route still works" || bad "X-Accel-Redirect to /site2/: $j"
 c=$(st /site3); [[ $c == 403 ]] && ok "and its redirect /site3 → /site3/ as well (403, nothing revealed)" || bad "/site3: $c"
 c=$(st /); [[ $c == 403 ]] && ok "/ (the site's route): 403" || bad "/: $c"
 j=$(get '/other/x'); jq -e '.uri == "/other/x" and .prefix == ""' <<<"$j" >/dev/null && ok "other paths: unchanged, no X-Forwarded-Prefix" || bad "/other/x: $j"
@@ -256,6 +260,78 @@ for i in $(seq 1 45); do
 done
 [[ $n429 -gt 0 ]] && ok "the verify endpoint is rate-limited ($n429 of 45 answered 429)" || bad "no 429"
 nginx -p "$ch/" -c nginx.conf -s stop
+sleep 0.5
+
+# The challenge lock (docs/security-hardening.md §1): a locked address gets the challenge on every site
+# until it solves one; a honeypot hit a browser made while following another page locks instead of
+# blocking. 127.0.0.0/8 is private, exempt from blocks and traps, so this copy of the challenge release
+# counts it as public (the geo in static/http.conf, for this test only).
+lk=/tmp/release-lock
+rm -rf "$lk"; cp -a "$ch" "$lk"
+sed -i '/^ *127\.0\.0\.0\/8 *1;/d' "$lk/static/http.conf"
+grep -q '127.0.0.0/8' "$lk/static/http.conf" && bad "test setup: 127.0.0.0/8 is still private"
+meta 3
+printf '# pspm snapshot traps\n# serial 1\nexact|printer.example.ch|/.env\t0\tactive:7\n' >/var/lib/pspm/state/traps.tsv
+nginx -p "$lk/" -c nginx.conf; sleep 1
+lsync() { curl -s "http://127.0.0.1:9080/pspm-sync${1:-}" || true; }
+lsync >/dev/null
+XS=(-H 'Sec-Fetch-Mode: no-cors' -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Dest: image')
+p4() { curl -s --interface 127.0.0.4 --resolve printer.example.ch:80:127.0.0.1 "$@" || true; }
+# 1. a lock from PHP's side: the public route answers the challenge page to a navigation, 403 to the rest
+r=$(lsync '?lock=127.0.0.4'); jq -e '.locked == true and .key == "127.0.0.4"' <<<"$r" >/dev/null && ok "pspm-sync?lock= locks a client key" || bad "lock: $r"
+r=$(lsync '?lock=not-a-key'); grep -q 'not a client key' <<<"$r" && ok "a key that is no client key is refused" || bad "bad key: $r"
+p4 -H "$H" -D "$hd" -o "$pg" http://printer.example.ch/api/x
+[[ $(code "$hd") == 403 ]] && grep -q 'name="salt"' "$pg" && ok "locked: a public route answers the challenge page" || bad "locked navigation: $(code "$hd")"
+outcome locked && ok "security log: locked" || bad "outcome: $(tail -n1 "$sec")"
+c=$(p4 -o /dev/null -w '%{http_code}' -H 'Accept: application/json' http://printer.example.ch/api/x); [[ $c == 403 ]] && ok "locked: a request that is not a navigation gets 403" || bad "locked json: $c"
+c=$(p4 -o /dev/null -w '%{http_code}' http://printer.example.ch/.pspm/challenge/worker.js); [[ $c == 200 ]] && ok "locked: the challenge's own files are served" || bad "locked worker: $c"
+# 2. solving ends the lock: the public route answers again, even without the pass
+p4 -D "$hd" -o "$bd" -X POST --data "$(php /src/tests/challenge-solve.php solve <"$pg")" http://printer.example.ch/.pspm/challenge/verify
+lc=$(hv "$hd" set-cookie); lc=${lc%%;*}
+[[ $(code "$hd") == 303 ]] && ok "locked: the challenge can be solved" || bad "locked solve: $(code "$hd")"
+j=$(p4 http://printer.example.ch/api/x); jq -e '.uri == "/api/x"' <<<"$j" >/dev/null && ok "a solved challenge ends the lock (no pass needed on a public route)" || bad "after the solution: $j"
+# 3. locked again: a pass from before the lock does not unlock; an admin's unlock does
+sleep 1
+lsync '?lock=127.0.0.4' >/dev/null
+c=$(p4 -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: $lc" http://printer.example.ch/api/x); [[ $c == 403 ]] && ok "locked again: a pass from before the lock does not unlock" || bad "old pass: $c"
+r=$(lsync '?unlock=127.0.0.4'); jq -e '.locked == false' <<<"$r" >/dev/null && [[ $(p4 -o /dev/null -w '%{http_code}' http://printer.example.ch/api/x) == 200 ]] && ok "pspm-sync?unlock= ends a lock" || bad "unlock: $r"
+# 4. a honeypot hit: a script is blocked, a browser following another page is locked
+c=$(curl -s --interface 127.0.0.5 --resolve printer.example.ch:80:127.0.0.1 -o /dev/null -w '%{http_code}' http://printer.example.ch/.env || true)
+c2=$(curl -s --interface 127.0.0.5 --resolve printer.example.ch:80:127.0.0.1 -o /dev/null -w '%{http_code}' http://printer.example.ch/api/x || true)
+[[ $c == 000 && $c2 == 000 ]] && outcome blocked && ok "a script that hits a trap: 444, and its next request is blocked" || bad "script trap: $c $c2 $(tail -n1 "$sec" | jq -r .out)"
+curl -s --interface 127.0.0.6 --resolve printer.example.ch:80:127.0.0.1 "${XS[@]}" -o /dev/null http://printer.example.ch/.env || true
+outcome trap-lock:7 && ok "a browser following another page that hits a trap: 444, outcome trap-lock" || bad "cross-site trap outcome: $(tail -n1 "$sec" | jq -r .out)"
+curl -s --interface 127.0.0.6 --resolve printer.example.ch:80:127.0.0.1 -H "$H" -D "$hd" -o "$pg" http://printer.example.ch/api/x || true
+[[ $(code "$hd") == 403 ]] && grep -q 'name="salt"' "$pg" && ok "it is locked, not blocked: the challenge page" || bad "cross-site after the trap: $(code "$hd")"
+r=$(lsync '?status=1'); jq -e '.loaded.locks.count >= 1' <<<"$r" >/dev/null && ok "status reports the locks" || bad "status: $r"
+tail -n1 "$sec" | jq -e '.sfm == "" and .sfs == ""' >/dev/null && ok "security log: sfm and sfs are logged (empty for a navigation without them)" || bad "log fields: $(tail -n1 "$sec")"
+# 4b. trust per site (docs/security-hardening.md §5): an address authorised on printer is exempt from traps and blocks
+#     there, and nowhere else
+printf '# pspm snapshot trusted\n# serial 1\n# lens4 32\n# lens6 \n127.0.0.9/32\t0\tauthorised:%s\n' "$P" >/var/lib/pspm/state/trusted.tsv
+printf '# pspm snapshot traps\n# serial 3\nexact|printer.example.ch|/.env\t0\tactive:7\nexact|app.example.ch|/.env\t0\tactive:9\n' >/var/lib/pspm/state/traps.tsv
+lsync >/dev/null
+c=$(curl -s --interface 127.0.0.9 --resolve printer.example.ch:80:127.0.0.1 -o /dev/null -w '%{http_code}' -H "$H" http://printer.example.ch/.env || true)
+[[ $c == 403 ]] && [[ $(tail -n1 "$sec" | jq -r .out) == challenge-needed ]] && ok "authorised on printer: its trap does not fire there (the policy still applies: the challenge)" || bad "scoped on printer: $c $(tail -n1 "$sec" | jq -r .out)"
+curl -sk --interface 127.0.0.9 --resolve app.example.ch:443:127.0.0.1 -o /dev/null https://app.example.ch/.env || true
+[[ $(tail -n1 "$sec" | jq -r .out) == trap:9 ]] && ok "authorised on printer only: the trap on app fires (trap:9)" || bad "scoped on app: $(tail -n1 "$sec" | jq -r .out)"
+c=$(curl -sk --interface 127.0.0.9 --resolve app.example.ch:443:127.0.0.1 -o /dev/null -w '%{http_code}' https://app.example.ch/x || true)
+c2=$(curl -s --interface 127.0.0.9 --resolve printer.example.ch:80:127.0.0.1 -o /dev/null -w '%{http_code}' http://printer.example.ch/api/x || true)
+[[ $c == 000 && $c2 == 200 ]] && ok "the block holds on app (444) and not on printer, where the address is authorised" || bad "scoped block: app $c, printer $c2"
+rm -f /var/lib/pspm/state/trusted.tsv
+# 5. the trap breaker pauses trap blocking; a pinned trap keeps blocking (docs/security-hardening.md §3.1)
+meta 4 "$(printf 'traps_pause_until\t0\t%s' $((now + 3600)))"
+printf '# pspm snapshot traps\n# serial 2\n# pinned 8\nexact|printer.example.ch|/.env\t0\tactive:7\nexact|printer.example.ch|/.git/config\t0\tactive:8\n' >/var/lib/pspm/state/traps.tsv
+lsync >/dev/null
+curl -s --interface 127.0.0.7 --resolve printer.example.ch:80:127.0.0.1 -o /dev/null http://printer.example.ch/.env || true
+sleep 0.3
+[[ $(tail -n1 "$sec" | jq -r .out) == trap-paused:7,* ]] && ok "trap breaker: a hit on an active trap is only recorded (trap-paused, then the gate's decision)" || bad "paused: $(tail -n1 "$sec" | jq -r .out)"
+c=$(curl -s --interface 127.0.0.7 --resolve printer.example.ch:80:127.0.0.1 -o /dev/null -w '%{http_code}' http://printer.example.ch/api/x || true)
+[[ $c == 200 ]] && ok "trap breaker: the address is not blocked" || bad "paused, next request: $c"
+curl -s --interface 127.0.0.8 --resolve printer.example.ch:80:127.0.0.1 -o /dev/null http://printer.example.ch/.git/config || true
+outcome trap:8 && ok "trap breaker: a pinned trap keeps blocking" || bad "pinned: $(tail -n1 "$sec" | jq -r .out)"
+nginx -p "$lk/" -c nginx.conf -s stop
+rm -f /var/lib/pspm/state/traps.tsv
+[[ $fails == 0 ]] || { echo "$fails challenge lock checks failed"; exit 1; }
 kill "$echopid" 2>/dev/null || true
 # what install.sh's verify step refuses after a reload (installer/apply.sh, verify_release)
 lerr=$(grep -E '\[(emerg|alert|crit)\]|lua (entry thread aborted|runtime error)' /var/log/nginx/error.log || true)

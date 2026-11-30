@@ -117,7 +117,7 @@ final class Dashboard
         if ($waiting) { $why[] = "$waiting waiting for a certificate"; if (self::RANK[$level] < 2) $level = 'amber'; }
         $soon = (int)DB::val("SELECT count(*) FROM client_certs WHERE revoked_at IS NULL AND not_after BETWEEN now() AND now() + interval '30 days'");
         $new7 = array_column(DB::all("SELECT subject_cn FROM client_certs WHERE issued_at > now() - interval '7 days' ORDER BY issued_at DESC"), 'subject_cn');
-        $caSoon = array_column(DB::all("SELECT name FROM cas WHERE not_after < now() + interval '1 year'"), 'name');
+        $caSoon = array_column(DB::all("SELECT name FROM cas WHERE deleted_at IS NULL AND not_after < now() + interval '1 year'"), 'name');
         if ($soon) { $why[] = "$soon client certificates expire within 30 days"; if ($level !== 'red') $level = 'amber'; }
         $issued = $new7 ? ['Issued in 7 days: ' . implode(', ', array_slice($new7, 0, 5)) . (count($new7) > 5 ? ' …' : '')] : [];
         $ca = $caSoon ? ['CA expiring within a year: ' . implode(', ', $caSoon)] : [];
@@ -173,19 +173,30 @@ final class Dashboard
         $runAge = $run ? time() - strtotime($run['started_at']) : null;
         $analysisAge = $analysis ? time() - strtotime($analysis['started_at']) : null;
         if ($analysisAge !== null && $analysisAge > 1800) $runAge = max((int)$runAge, 601);   // an analysis stuck for 30 minutes counts as a problem
-        $breaker = (bool)($scan['breaker_tripped'] ?? false);
+        // breakers per source (docs/security-hardening.md §3.1): the decisions turn the tile red, the others amber
+        $paused = [];
+        foreach (Blocks::BREAKER_GROUPS as $g => $label) if ($p = Blocks::paused($g)) $paused[$g] = $p;
+        $breaker = isset($paused['decisions']);
         $f = ['mode' => $ai['mode'], 'ai_model' => AI::configured() ? $ai['model'] : null, 'log_read_at' => self::iso($run['started_at'] ?? null),
             'analysis_at' => self::iso($analysis['started_at'] ?? null), 'analysis_running' => $analysis && $analysis['finished_at'] === null,
             'blocks_24h' => (int)DB::val("SELECT count(*) FROM block_history WHERE created_by = 'system' AND created_at > now() - interval '24 hours'"),
-            'breaker_tripped' => $breaker];
+            'breaker_tripped' => $breaker, 'breakers' => array_map(fn($p) => ['at' => $p['at'] ?? null, 'until' => $p['until'] ?? null, 'trips' => (int)($p['trips'] ?? 1)], $paused)];
         $lines = ["Mode: {$f['mode']} · AI: " . ($f['ai_model'] ?? 'off'),
             'Log read: ' . ($run ? ago($run['started_at']) : 'never') . ' · analysis: '
             . ($analysis ? ($f['analysis_running'] ? 'running since ' . ago($analysis['started_at']) : ago($analysis['started_at'])) : 'never'),
             "Blocks in 24 h: {$f['blocks_24h']}"];
-        if ($breaker) $lines[] = 'Circuit breaker tripped: dry-run until an admin resets it';
+        $pauseLines = [];
+        foreach ($paused as $g => $p) {
+            $pauseLines[] = 'Circuit breaker: ' . Blocks::BREAKER_GROUPS[$g] . ' paused until ' . (empty($p['until']) ? 'an admin resets it' : fmt_time($p['until'], 'H:i'));
+        }
+        // AI blocks on one model: warned, never switched off (docs/security-hardening.md §7.1)
+        $oneModel = $ai['mode'] === 'enforce' && AI::configured('main') && !AI::configured('verify');
+        if ($oneModel) $pauseLines[] = 'AI blocks rest on one model: set a verification model (Settings → Models)';
+        $f['one_model'] = $oneModel;
+        array_push($lines, ...$pauseLines);
         $stale = $runAge === null || $runAge > 600;
-        return self::tile('Security scan', $breaker ? 'red' : ($stale ? 'amber' : 'green'), $f, $lines, '/security', 'get_security',
-            $breaker ? [end($lines)] : ($stale ? [$lines[1]] : []));
+        return self::tile('Security scan', $breaker ? 'red' : ($stale || $paused || $oneModel ? 'amber' : 'green'), $f, $lines, '/security', 'get_security',
+            $pauseLines ?: ($stale ? [$lines[1]] : []));
     }
 
     private static function behaviour(string $role, array $c): array

@@ -23,10 +23,32 @@ if (is_post() && in_array(post('action'), ['runtime', 'test_mail'], true)) {
         flash($ok ? "Test mail sent to $to." : 'The test mail failed: ' . ($to ? $err : 'not an e-mail address'), $ok ? 'success' : 'danger');
         redirect('/settings#runtime');
     }
+    // A stored secret's destination (docs/security-hardening.md §8): sending a stored key or password to
+    // another place, while it stays stored, needs password and code again; otherwise nothing is saved.
+    $moves = [];
+    $cur = AI::settings();
+    $kept = fn(string $p) => trim((string)post("{$p}_key")) === '' && !isset($_POST["{$p}_key_clear"]);
+    if ($cur['key_enc'] !== '' && $kept('ai') && (trim((string)post('ai_base_url')) ?: AI::DEFAULTS['base_url']) !== $cur['base_url']) $moves[] = 'the API URL of the main model';
+    foreach (['check' => ['Injection check', AI::CHECK_DEFAULTS, 'ai_check'], 'verify' => ['Verification model', AI::VERIFY_DEFAULTS, 'ai_verify']] as $p => [$label, $defaults, $key]) {
+        $m = array_replace($defaults, (array)Settings::get($key, []));
+        $same = isset($_POST["{$p}_same"]);
+        $stored = $same ? $cur['key_enc'] !== '' : (string)$m['key_enc'] !== '';
+        $where = [trim((string)post("{$p}_base_url")), $same, $p === 'check' ? (Validate::enum(post('check_type'), array_keys(AI::CHECK_TYPES)) ?? 'decisions') : ''];
+        $was = [(string)$m['base_url'], (bool)$m['same_as_main'], $p === 'check' ? (string)$m['type'] : ''];
+        if ($stored && $kept($p) && $where !== $was) $moves[] = "the API of the $label";
+    }
+    $sm = Notify::smtp();
+    if ($sm['pass_enc'] !== '' && trim((string)post('smtp_pass')) === '' && [trim((string)post('smtp_host')), Validate::int(post('smtp_port'), 1, 65535) ?? 587,
+        Validate::enum(post('smtp_security'), ['starttls', 'tls', 'none']) ?? 'starttls'] !== [(string)$sm['host'], (int)$sm['port'], (string)$sm['security']]) $moves[] = 'the SMTP relay';
+    if ($moves && !Auth::reauthFresh()) {
+        flash('Changing where a stored key or password is sent (' . implode(', ', $moves) . ') needs your password and code first. Nothing was saved.', 'warning');
+        redirect('/reauth?next=' . rawurlencode('/settings'));
+    }
     $lf = ['max_failures' => Validate::int(post('max_failures'), 3, 1000), 'window_secs' => Validate::int(post('window_mins'), 1, 1440),
         'ban_secs' => Validate::int(post('ban_hours'), 1, 8760)];
     if (in_array(null, $lf, true)) $errors['login'] = 'Sign-in protection: whole numbers within range.';
     else Settings::set('login', ['max_failures' => $lf['max_failures'], 'window_secs' => $lf['window_secs'] * 60, 'ban_secs' => $lf['ban_secs'] * 3600]);
+    $freshAi = Settings::get('ai') === null;   // nothing saved yet: a new installation (docs/security-hardening.md §7.1)
     $ai = AI::settings();
     $u = trim((string)post('ai_base_url'));
     if ($u !== '' && ($p = AI::urlProblem($u))) $errors['ai_base_url'] = "Main model, API URL: $p";
@@ -44,6 +66,8 @@ if (is_post() && in_array(post('action'), ['runtime', 'test_mail'], true)) {
     unset($ai['confidence']);   // replaced by the aggressiveness (0.85 at 0.5)
     $ai['analyse_authorised'] = isset($_POST['ai_authorised']);
     $ai['reaction_hours'] = Validate::int(post('reaction_hours'), 1, 720) ?? $ai['reaction_hours'];
+    $ai['lock_hours'] = Validate::int(post('lock_hours'), 1, 168) ?? $ai['lock_hours'];
+    $ai['watch_locks'] = isset($_POST['watch_locks']);
     Settings::set('ai', $ai);
     // the injection check
     $ck = array_replace(AI::CHECK_DEFAULTS, (array)Settings::get('ai_check', []));
@@ -58,6 +82,9 @@ if (is_post() && in_array(post('action'), ['runtime', 'test_mail'], true)) {
     if (isset($_POST['check_key_clear'])) $ck['key_enc'] = '';
     $ck['daily_cap'] = Validate::int(post('check_daily_cap'), 1, 100000) ?? $ck['daily_cap'];
     $ck['threshold'] = max(0.05, min(0.99, (float)post('check_threshold', $ck['threshold'])));
+    $pl = trim((string)post('check_labels'));
+    if ($pl !== '' && strlen($pl) <= 200 && @preg_match('/' . str_replace('/', '\/', $pl) . '/i', 'x') !== false) $ck['positive_labels'] = $pl;
+    elseif ($pl !== '') $errors['check_labels'] = 'Injection labels: a pattern, e.g. injection|jailbreak|^LABEL_1$';
     Settings::set('ai_check', $ck);
     // the verifier
     $vf = array_replace(AI::VERIFY_DEFAULTS, (array)Settings::get('ai_verify', []));
@@ -71,9 +98,19 @@ if (is_post() && in_array(post('action'), ['runtime', 'test_mail'], true)) {
     $vf['daily_cap'] = Validate::int(post('verify_daily_cap'), 1, 100000) ?? $vf['daily_cap'];
     $vf['timeout'] = Validate::int(post('verify_timeout'), 10, 900) ?? $vf['timeout'];
     Settings::set('ai_verify', $vf);
+    // A verifier for enforce (docs/security-hardening.md §7.1): a box that saves its first model without one runs in
+    // dry-run until one is set, and may not choose enforce before. An existing box keeps blocking and is warned.
+    if ($freshAi && $ai['model'] !== '' && $ai['mode'] === 'enforce' && !AI::configured('verify')) {
+        $ai['mode'] = 'dry-run'; $ai['verifier_required'] = true;
+        Settings::set('ai', $ai);
+        flash('AI blocks on this box need a verification model (an independent second opinion). Until one is set under Models, the scan runs in dry-run: it reports what it would block.', 'warning');
+    }
     Settings::set('unknown_hosts', ['threshold' => Validate::int(post('unknown_threshold'), 0, 1000) ?? 5, 'window' => 60 * (Validate::int(post('unknown_window'), 1, 1440) ?? 60)]);
     Settings::set('traps', ['enabled' => isset($_POST['traps_enabled'])]);
-    Settings::set('trust', ['authorised_days' => Validate::int(post('authorised_days'), 1, 365) ?? 30]);
+    Settings::set('trust', ['authorised_days' => Validate::int(post('authorised_days'), 1, 365) ?? 7]);
+    $fs = str_replace(',', '.', trim((string)post('firewall_share', '')));
+    if ($fs !== '' && (!is_numeric($fs) || (float)$fs < 0 || (float)$fs > 1)) $errors['firewall_share'] = 'Firewall share: a number from 0 to 1, e.g. 0.5.';
+    elseif ($fs !== '') Settings::set('blocking', ['firewall_share' => round((float)$fs, 2)]);
     Settings::set('behaviour', ['interval_hours' => Validate::int(post('behaviour_hours'), 1, 168) ?? Behaviour::DEFAULT_INTERVAL_HOURS]);
     Settings::set('pki', ['strict' => isset($_POST['pki_strict'])]);
     // the browser challenge (docs/browser-challenge.md §4.7): a field left empty keeps its value, one out of bounds the default
@@ -218,6 +255,10 @@ $ai = AI::settings(); $smtp = Notify::smtp(); $uh = Settings::get('unknown_hosts
 <div class="settings-group col-xxl-10 mt-5" id="runtime">
 <h2 class="h5">Runtime <span class="badge text-bg-success align-middle">takes effect at once</span></h2>
 <?= errors_box(array_intersect_key($errors, ['login' => 1, 'smtp_security' => 1, 'backup_pass' => 1, 'ai_base_url' => 1, 'check_base_url' => 1, 'verify_base_url' => 1, 'ai_aggressiveness' => 1])) ?>
+<?php if (!Auth::reauthFresh()): ?>
+<p class="small text-muted">Sending a stored key or password to another API URL or mail server asks for your password and code:
+  <a href="/reauth?next=/settings">confirm it is you</a> first, then save. A new key typed with the new URL needs no confirmation.</p>
+<?php endif; ?>
 <form method="post" id="test-mail-form"><?= csrf_field() ?><input type="hidden" name="action" value="test_mail"></form>
 <form method="post" autocomplete="off"><?= csrf_field() ?><input type="hidden" name="action" value="runtime">
 <div class="row g-3">
@@ -242,10 +283,17 @@ $ai = AI::settings(); $smtp = Notify::smtp(); $uh = Settings::get('unknown_hosts
           'model_help' => 'Decision model: e.g. typesafe/jev-1.14. Chat: the model id. Classifier: a name for the log and the cache. Empty: off.',
           'url_help' => 'Decision model: the decisions endpoint (empty: ' . AI::DECISIONS_URL . '). Classifier: the full URL that takes {"inputs": [...]}. Chat: the OpenAI-compatible base URL.',
           'same' => f_check('check_same', 'Same key as the main model (a chat check also uses its URL)', $ck['same_as_main']),
-          'after' => [f_text('check_threshold', 'Injection from score', $ck['threshold'], [], '0.05–0.99; the score is the probability of an injection')]]) ?>
-      <?php $vf = AI::model('verify'); ?>
+          'after' => [f_text('check_threshold', 'Injection from score', $ck['threshold'], [], '0.05–0.99; the score is the probability of an injection'),
+              f_text('check_labels', 'Classifier labels that mean injection', $ck['positive_labels'], $errors, 'Classifier API only: a pattern over the labels, case-insensitive.')]]) ?>
+      <?php $vf = AI::model('verify'); $mainM = AI::model('main');
+      $oneModel = $ai['mode'] === 'enforce' && AI::configured('main') && !AI::configured('verify');
+      $sameModel = $vf['model'] !== '' && $vf['model'] === $mainM['model'] && ($vf['same_as_main'] || $vf['base_url'] === $mainM['base_url']); ?>
       <?= $modelGroup('verify', 'verify', 'An independent second opinion on every automatic block, with the same evidence but not the first verdict. Both must say block; '
           . 'if they disagree, the address becomes a finding with the reaction time. Honeypot proposals count only when it agrees. Empty: off, as before.', $vf, [
+          'before' => array_merge($oneModel ? ['<div class="alert alert-warning py-2 small mb-2">AI blocks on this box rest on one model. Set a verification model here: '
+                  . 'an attacker then has to fool two models, and a mistake of one is caught by the other.</div>'] : [],
+              $sameModel ? ['<div class="alert alert-warning py-2 small mb-2">The verification model is the main model at the same API: at temperature 0 that is a repetition, not a second opinion. '
+                  . 'Choose a model of another family.</div>'] : []),
           'model_help' => 'Best from another model family than the main model, e.g. a stronger one. Empty: off.',
           'same' => f_check('verify_same', 'Same API URL and key as the main model', $vf['same_as_main'])]) ?>
     <?= $end ?>
@@ -258,6 +306,8 @@ $ai = AI::settings(); $smtp = Notify::smtp(); $uh = Settings::get('unknown_hosts
           'number', '', ['min' => '0', 'max' => '1', 'step' => '0.01']) ?>
       <?= f_check('ai_authorised', 'Also analyse authorised actors (pseudonymised; reported, never blocked)', (bool)$ai['analyse_authorised']) ?>
       <?= f_text('reaction_hours', 'Reaction time for risky findings (hours)', $ai['reaction_hours'], [], 'No reaction within this time blocks the (untrusted) address.', 'number') ?>
+      <?= f_check('watch_locks', 'A watch verdict locks the address: the browser challenge on every site until it is solved', (bool)($ai['watch_locks'] ?? true)) ?>
+      <?= f_text('lock_hours', 'A lock lasts (hours)', $ai['lock_hours'] ?? 24, [], 'Also for honeypot and unknown-host hits a browser made while following another page. 1–168; a solved challenge ends it earlier.', 'number') ?>
       <?= f_text('round_minutes', 'AI time per analysis round (minutes)', intdiv((int)$ai['round_budget'], 60), [], 'After this, no new batch starts; the rest comes back in the next round (every 4 minutes). 1–60.', 'number') ?>
     <?= $end ?>
   </div>
@@ -267,7 +317,10 @@ $ai = AI::settings(); $smtp = Notify::smtp(); $uh = Settings::get('unknown_hosts
         <div class="col-6"><?= f_text('unknown_window', 'within (minutes)', intdiv((int)($uh['window'] ?? 3600), 60), [], '', 'number') ?></div></div>
       <?= f_check('traps_enabled', 'Honeypots', (bool)(Settings::get('traps', [])['enabled'] ?? true)) ?>
       <?= f_check('firewall_enforcement', 'Firewall enforcement (blocks and blocklists drop on every port)', (bool)Settings::get('firewall_enforcement')) ?>
-      <?= f_text('authorised_days', 'Authorised addresses expire after (days without a new authorisation)', (int)(Settings::get('trust', [])['authorised_days'] ?? 30), [], '', 'number') ?>
+      <?= f_text('authorised_days', 'Authorised addresses expire after (days without a new authorisation)', (int)(Settings::get('trust', [])['authorised_days'] ?? 7), [], 'Default 7. An authorisation counts on the site it happened on.', 'number') ?>
+      <?= f_text('firewall_share', 'Firewall share of an automatic block', Blocks::firewallShare(), $errors, '0–1, default 0.5: the firewall drops the address for this share of the block, nginx refuses it for all of it. '
+          . 'What a blocked address still sends is counted; exploit requests bring the firewall back and step the block up. 1: the firewall for the whole block, as before. Blocks escalate 1 → 7 → 90 days.',
+          'number', '', ['min' => '0', 'max' => '1', 'step' => '0.05']) ?>
       <?= f_text('behaviour_hours', 'Search for risky behaviour every (hours)', Behaviour::intervalHours(), [], 'Default 12. Looks at the last 24 hours each time. Reaction deadlines and reminders are checked every 4 minutes regardless.', 'number') ?>
       <?= f_check('pki_strict', 'Strict certificates: from a CA that PSPM issues with, only certificates PSPM issued count', (bool)(Settings::get('pki', [])['strict'] ?? true)) ?>
     <?= $end ?>

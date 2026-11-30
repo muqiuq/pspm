@@ -14,12 +14,21 @@ var.pspm_outcome = "unknown-host"
 if var.pspm_private == "1" or pspm.trusted(ip) then return ngx.exit(444) end
 local cfg = ngx.shared.pspm_cfg
 local threshold = tonumber(cfg:get("unknown_threshold") or "5") or 5
+-- the unknown-host breaker (docs/security-hardening.md §3.1): refused as before, nothing counted or blocked
+if (tonumber(cfg:get("unknown_pause_until") or "0") or 0) > ngx.time() then return ngx.exit(444) end
 if threshold > 0 then
     local window = tonumber(cfg:get("unknown_window") or "3600") or 3600
-    local n = ngx.shared.pspm_unknown:incr(pspm.client_key(ip), 1, 0, window)
+    local key = pspm.client_key(ip)
+    local n = ngx.shared.pspm_unknown:incr(key, 1, 0, window)
     if n and n >= threshold then
-        pspm.block_now(ip, "unknown-host")
-        var.pspm_outcome = "unknown-block"
+        if pspm.shape() == "xs" then
+            -- a browser following another site's page: the challenge lock, never a block (docs/security-hardening.md §1.4)
+            pspm.lock(key)
+            var.pspm_outcome = "unknown-lock"
+        else
+            pspm.block_now(ip, "unknown-host")
+            var.pspm_outcome = "unknown-block"
+        end
     end
 end
 return ngx.exit(444)

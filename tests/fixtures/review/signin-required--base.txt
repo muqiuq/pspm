@@ -1,3 +1,7 @@
 Changes:
   ~ site app.example.test: sign-in, routes
+OPENS: site app.example.test: route /public/ /assets/ accepts Microsoft sign-in as an alternative
+OPENS: site app.example.test: /callback lost its own route and is reachable by: lan, cleared, cert, or Microsoft sign-in
 OPENS: site app.example.test: sign-in is now an alternative instead of required (Example staff: groups aaaa1111-2222-3333-4444-555566667777; e-mails ops@example.test)
+ALSO: Site app.example.test: route /callback is removed
+ALSO: Site app.example.test: route /either/ is removed

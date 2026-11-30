@@ -51,12 +51,13 @@ check(strlen($secret) === 32, 'enrolment shows a 160-bit secret');
 check(str_contains($b, 'data-otpauth="otpauth://totp/PSPM'), 'enrolment has the otpauth URI for the QR code');
 [$c, , $loc] = req('POST', '/login/enrol', ['_csrf' => csrf($b), 'code' => '000000']);
 check($c === 200, 'a wrong code is refused');
-[$c, , $loc] = req('POST', '/login/enrol', ['_csrf' => csrf($b), 'code' => Totp::code($secret, intdiv(time(), 30))]);
+$otpStep = intdiv(time(), 30);   // a code counts once: later re-authentications wait for the next step
+[$c, , $loc] = req('POST', '/login/enrol', ['_csrf' => csrf($b), 'code' => Totp::code($secret, $otpStep)]);
 check($c === 303 && $loc === '/', 'the right code completes the sign-in');
 [$c, $b] = req('GET', '/');
 check($c === 200 && str_contains($b, 'Proxy') && str_contains($b, 'Changes'), 'dashboard renders');
 check(!str_contains($b, 'Philipp'), 'the dashboard does not show the full name');
-foreach (['/sites', '/backends', '/access', '/certificates', '/signin', '/security', '/security?tab=behaviour', '/security?tab=traps', '/security?tab=blocklists', '/security?tab=trusted', '/security?tab=verdicts', '/backup', '/changes', '/settings', '/activity', '/help', '/account', '/about', '/sites/edit', '/backends/edit'] as $p) {
+foreach (['/sites', '/backends', '/access', '/certificates', '/signin', '/security', '/security?tab=behaviour', '/security?tab=traps', '/security?tab=blocklists', '/security?tab=trusted', '/security?tab=verdicts', '/security?tab=addresses', '/security?tab=addresses&q=203.0.113.9&sort=until', '/security?tab=addresses&q=2001:db8::/48', '/backup', '/changes', '/settings', '/activity', '/help', '/account', '/about', '/sites/edit', '/backends/edit'] as $p) {
     [$c, $b] = req('GET', $p);
     check($c === 200, "GET $p");
 }
@@ -115,7 +116,7 @@ check($c === 200 && str_contains($b, 'applied with install.sh') && str_contains(
     'settings: configuration and runtime sections');
 $runtime = ['action' => 'runtime', 'max_failures' => '7', 'window_mins' => '15', 'ban_hours' => '2',
     'traps_enabled' => '1', 'pki_strict' => '1', 'ai_authorised' => '1', 'smtp_port' => '587', 'smtp_security' => 'starttls', 'ai_daily_cap' => '200', 'ai_aggressiveness' => '0.5',
-    'reaction_hours' => '24', 'unknown_threshold' => '5', 'unknown_window' => '60', 'authorised_days' => '30', 'behaviour_hours' => '12',
+    'reaction_hours' => '24', 'unknown_threshold' => '5', 'unknown_window' => '60', 'authorised_days' => '30', 'behaviour_hours' => '12', 'watch_locks' => '1', 'lock_hours' => '24',
     'challenge_difficulty' => '5', 'challenge_count_max' => '', 'challenge_pass_hours' => '12'];
 [$c, , $loc] = req('POST', '/settings', ['_csrf' => csrf($b)] + $runtime);
 [, $b] = req('GET', '/settings');
@@ -150,6 +151,27 @@ check($c === 303 && str_contains($b, 'Saved. Main model: answered correctly in')
 check($c === 303 && str_contains($b, 'Saved. Injection check: answered correctly'), 'settings: the injection check with a key typed just now: Save and test works');
 [$c, $b] = req('GET', '/security?tab=ailog');
 check($c === 200 && str_contains($b, '>Test<') && str_contains($b, 'fake-main') && str_contains($b, 'connection test'), 'AI log: the test call with its request');
+// a stored key to another URL needs password and code (docs/security-hardening.md §8); a new key typed with the URL does not.
+// The injection check keeps its fields in these POSTs (the form always sends every field), so only the main model moves.
+$keep = ['check_type' => 'classifier', 'check_model' => 'fake-guard-auth', 'check_base_url' => 'http://127.0.0.1:8099/classify-auth'];
+[, $b] = req('GET', '/settings');
+[$c, , $loc] = req('POST', '/settings', ['_csrf' => csrf($b)] + $runtime + $keep + ['ai_base_url' => 'http://127.0.0.1:8098/v1', 'ai_model' => 'fake-main']);
+[, $b] = req('GET', '/settings');
+check($c === 303 && $loc === '/reauth?next=%2Fsettings' && str_contains($b, 'name="ai_base_url" value="http://127.0.0.1:8099/v1"') && str_contains($b, 'Nothing was saved'),
+    'settings: moving the stored key to another API URL is refused without re-authentication, and nothing was saved');
+[$c, , $loc] = req('POST', '/settings', ['_csrf' => csrf($b)] + $runtime + $keep + ['ai_base_url' => 'http://127.0.0.1:8098/v1', 'ai_model' => 'fake-main', 'ai_key' => 'fake-key']);
+[, $b] = req('GET', '/settings');
+check($c === 303 && $loc === '/settings#runtime' && str_contains($b, 'name="ai_base_url" value="http://127.0.0.1:8098/v1"'), 'settings: a key typed with the new URL is saved without re-authentication');
+[$c, , $loc] = req('POST', '/settings', ['_csrf' => csrf($b)] + $runtime + ['ai_base_url' => 'http://127.0.0.1:8098/v1', 'ai_model' => 'fake-main']);
+check($c === 303 && $loc === '/reauth?next=%2Fsettings', 'settings: a POST that would send the stored check key to another API (its fields missing) is refused too');
+[$c, $b] = req('GET', '/reauth?next=/settings');
+while (intdiv(time(), 30) <= $otpStep) usleep(300000);   // the enrolment's code step must be over
+[$c, , $loc] = req('POST', '/reauth?next=/settings', ['_csrf' => csrf($b), 'password' => $new, 'code' => Totp::code($secret, intdiv(time(), 30))]);
+check($c === 303 && $loc === '/settings', 're-authentication with password and code');
+[, $b] = req('GET', '/settings');
+[$c, , $loc] = req('POST', '/settings', ['_csrf' => csrf($b)] + $runtime + $keep + ['ai_base_url' => 'http://127.0.0.1:8099/v1', 'ai_model' => 'fake-main']);
+[, $b] = req('GET', '/settings');
+check($c === 303 && $loc === '/settings#runtime' && str_contains($b, 'name="ai_base_url" value="http://127.0.0.1:8099/v1"'), 'settings: after re-authentication the stored key may move');
 [, $b] = req('GET', '/settings');
 [$c] = req('POST', '/settings', ['_csrf' => csrf($b)] + $runtime + ['ai_model' => '', 'ai_key_clear' => '1', 'check_model' => '', 'check_key_clear' => '1']);   // AI off again for the next checks
 [$c, $b] = req('GET', '/');

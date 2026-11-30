@@ -111,7 +111,7 @@ final class SecScan
         }
     }
 
-    private static function tags(string $path): array
+    public static function tags(string $path): array
     {
         $t = [];
         foreach (self::TAGS as $k => $re) if (preg_match($re, $path)) $t[] = $k;
@@ -122,7 +122,7 @@ final class SecScan
     public static function ingest(): array
     {
         $act = $beh = $paths = $trust = [];
-        $fastBlocks = $trapHits = [];
+        $fastBlocks = $trapHits = $shadowHits = $nginxHits = [];
         $lines = 0;
         $clearedLinks = [];
         foreach (self::lines() as $d) {
@@ -133,42 +133,67 @@ final class SecScan
             $ts = strtotime((string)$d['t']) ?: time();
             $hour = gmdate('Y-m-d\TH:00:00\Z', $ts);
             $out = (string)($d['out'] ?? '');
+            // a shadow or paused trap hit that was let through carries the gate's decision after a comma
+            // ("trap-shadow:7,public"); the decision decides, the trap part feeds the traps
+            $decision = ($c = strrpos($out, ',')) !== false ? substr($out, $c + 1) : $out;
             $st = (int)($d['st'] ?? 0);
             $ust = (int)($d['ust'] ?? 0);
             $path = strtolower(substr((string)($d['nuri'] ?? $d['uri'] ?? '/'), 0, 200));
             $site = (string)($d['site'] ?? '');
             $host = strtolower((string)($d['host'] ?? ''));
             // a tampered or replayed browser challenge counts as denied; its page (403) and an expired one do not (docs/browser-challenge.md §4.8)
-            $denied = in_array($out, ['denied', 'banned', 'blocked', 'signin-denied', 'challenge-invalid'], true) || str_starts_with($out, 'trap');
-            $challenged = $out === 'challenge-needed' || $out === 'challenge-expired';
-            $unknown = str_starts_with($out, 'unknown');
-            // fast pass: blocks nginx already placed
+            $denied = in_array($decision, ['denied', 'banned', 'blocked', 'signin-denied', 'challenge-invalid', 'locked'], true) || (bool)preg_match('/^trap(-lock)?:/', $decision);
+            $challenged = $decision === 'challenge-needed' || $decision === 'challenge-expired';
+            $unknown = str_starts_with($decision, 'unknown');
+            // a browser following another site's page: any page can cause such a request, so it is counted
+            // apart and is never evidence against the address (docs/security-hardening.md §1.5)
+            $xs = IP::shape((string)($d['sfm'] ?? ''), (string)($d['sfs'] ?? '')) === 'xs';
+            $tags = self::tags($path);
+            // fast pass: blocks nginx already placed (a trap-lock is a lock, not a block)
             if (preg_match('/^trap:(\d+)$/', $out, $m)) { $fastBlocks[$key] = ['trap', "honeypot hit: $host$path (trap {$m[1]})"]; $trapHits[(int)$m[1]] = ($trapHits[(int)$m[1]] ?? 0) + 1; }
-            elseif (preg_match('/^trap-shadow:(\d+)$/', $out, $m)) $trapHits[(int)$m[1]] = ($trapHits[(int)$m[1]] ?? 0) + 1;
+            elseif (preg_match('/^trap-(?:shadow|lock|paused):(\d+)/', $out, $m)) {
+                if (!$xs) {
+                    $trapHits[(int)$m[1]] = ($trapHits[(int)$m[1]] ?? 0) + 1;
+                    // who asked while the trap was not blocking: the ordinary-visitor veto reads it (docs/security-hardening.md §4.2)
+                    if (!str_starts_with($out, 'trap-lock')) { $sk = "{$m[1]}|$key|" . gmdate('Y-m-d', $ts); $shadowHits[$sk] = ($shadowHits[$sk] ?? 0) + 1; }
+                }
+            }
             elseif ($out === 'unknown-block') $fastBlocks[$key] = ['unknown-host', 'requests for host names that no site serves'];
             // activity per client and hour
             $a = &$act["$key|$hour"];
-            $a ??= ['req' => 0, 'denied' => 0, 's404' => 0, 's5xx' => 0, 'unknown' => 0, 'exploits' => 0, 'ust401' => 0, 'bytes' => 0, 'posts' => 0, 'tags' => [], 'paths' => [], 'uas' => [], 'sites' => [], 'out' => []];
+            $a ??= ['req' => 0, 'denied' => 0, 's404' => 0, 's5xx' => 0, 'unknown' => 0, 'exploits' => 0, 'ust401' => 0, 'bytes' => 0, 'posts' => 0, 'tags' => [], 'paths' => [], 'uas' => [], 'sites' => [], 'out' => [],
+                'xs_req' => 0, 'xs_denied' => 0, 'xs_404' => 0, 'xs_unknown' => 0, 'xs_exploits' => 0, 'xs_trap' => 0];
             $a['req']++; $a['bytes'] += (int)($d['bs'] ?? 0);
-            if ($denied) $a['denied']++;
-            if ($st === 404) $a['s404']++;
             if ($st >= 500) $a['s5xx']++;
-            if ($unknown) $a['unknown']++;
             if ($ust === 401 || $ust === 403) $a['ust401']++;
             if (($d['m'] ?? '') === 'POST') $a['posts']++;
-            $tags = self::tags($path);
-            foreach ($tags as $t) $a['tags'][$t] = ($a['tags'][$t] ?? 0) + 1;
-            if ($tags && !$unknown) $a['exploits']++;   // at a site; by IP or for an unknown host name it is a probe ("unknown")
-            if (count($a['paths']) < 40 || isset($a['paths'][$path])) $a['paths'][$path] = ($a['paths'][$path] ?? 0) + 1;
+            if ($xs) {
+                $a['xs_req']++;
+                if ($denied) $a['xs_denied']++;
+                if ($st === 404) $a['xs_404']++;
+                if ($unknown) $a['xs_unknown']++;
+                if ($tags && !$unknown) $a['xs_exploits']++;
+                if (str_starts_with($out, 'trap-lock')) $a['xs_trap']++;
+            } else {
+                if ($denied) $a['denied']++;
+                if ($st === 404) $a['s404']++;
+                if ($unknown) $a['unknown']++;
+                foreach ($tags as $t) $a['tags'][$t] = ($a['tags'][$t] ?? 0) + 1;
+                if ($tags && !$unknown) $a['exploits']++;   // at a site; by IP or for an unknown host name it is a probe ("unknown")
+                if (count($a['paths']) < 40 || isset($a['paths'][$path])) $a['paths'][$path] = ($a['paths'][$path] ?? 0) + 1;
+            }
             $ua = substr((string)($d['ua'] ?? ''), 0, 150);
-            if (count($a['uas']) < 5 || isset($a['uas'][$ua])) $a['uas'][$ua] = ($a['uas'][$ua] ?? 0) + 1;
+            if (!$xs && (count($a['uas']) < 5 || isset($a['uas'][$ua]))) $a['uas'][$ua] = ($a['uas'][$ua] ?? 0) + 1;
             if ($site !== '') $a['sites'][$site] = true;
-            $a['out'][$out ?: '-'] = ($a['out'][$out ?: '-'] ?? 0) + 1;
+            $a['out'][$decision ?: '-'] = ($a['out'][$decision ?: '-'] ?? 0) + 1;
+            if ($decision !== $out) { $tp = explode(':', $out, 2)[0]; $a['out'][$tp] = ($a['out'][$tp] ?? 0) + 1; }   // e.g. trap-shadow, next to the decision
             unset($a);
-            // trust registry: authorised by certificate or sign-in (plan §15.2)
-            if ($out === 'cert' && !empty($d['fp'])) $trust[$key] = 'cert:' . $d['fp'];
-            if ($out === 'signin' && !empty($d['user'])) $trust[$key] = 'signin:' . $d['user'];
-            if ($out === 'cleared') $trust[$key] ??= 'cleared';
+            // trust registry: authorised by certificate or sign-in, on every site it happened on in this batch (plan §15.2, docs/security-hardening.md §5)
+            if ($decision === 'cert' && !empty($d['fp'])) { $trust[$key]['source'] = 'cert:' . $d['fp']; $trust[$key]['scopes'][$site !== '' ? $site : '*'] = true; }
+            if ($decision === 'signin' && !empty($d['user'])) { $trust[$key]['source'] = 'signin:' . $d['user']; $trust[$key]['scopes'][$site !== '' ? $site : '*'] = true; }
+            if ($decision === 'cleared' && !isset($trust[$key])) $trust[$key] = ['source' => 'cleared', 'scopes' => []];
+            // a blocked address that still sends: the block's nginx phase (docs/security-hardening.md §11.1); never a cross-site request
+            if ($decision === 'blocked' && !$xs) { $nginxHits[$key]['n'] = ($nginxHits[$key]['n'] ?? 0) + 1; if ($tags) $nginxHits[$key]['attack'] = ($nginxHits[$key]['attack'] ?? 0) + 1; }
             // behaviour features: per address, certificate, user, link grant
             $actors = [['ip', $key]];
             if ($out === 'cert' && !empty($d['fp'])) $actors[] = ['cert', (string)$d['fp']];
@@ -181,8 +206,10 @@ final class SecScan
             foreach ($actors as [$type, $actor]) {
                 $b = &$beh["$type|$actor|$hour"];
                 $b ??= ['req' => 0, 'bytes' => 0, 'denied' => 0, 's404' => 0, 'ust401' => 0, 'posts' => 0, 'paths' => [], 'p404' => [], 'sites' => [], 'dsites' => [], 'ips' => [], 'uas' => [],
-                    'mins' => array_fill(0, 60, 0), 'login401' => []];
+                    'mins' => array_fill(0, 60, 0), 'login401' => [], 'xs_req' => 0];
                 $b['req']++; $b['bytes'] += (int)($d['bs'] ?? 0);
+                $b['mins'][(int)gmdate('i', $ts)]++;
+                if ($xs) { $b['xs_req']++; unset($b); continue; }   // no detector fires on what another page caused
                 if ($denied) $b['denied']++;
                 if ($st === 404) { $b['s404']++; if (count($b['p404']) < 200) $b['p404'][$path] = true; }
                 if ($ust === 401 || $ust === 403) {
@@ -198,14 +225,14 @@ final class SecScan
                 }
                 if (count($b['ips']) < 50) $b['ips'][$key] = true;
                 if (count($b['uas']) < 10 || isset($b['uas'][$ua])) $b['uas'][$ua] = true;
-                $b['mins'][(int)gmdate('i', $ts)]++;
                 unset($b);
             }
-            // attack paths: refused requests and what the backends answered (trap evidence)
+            // attack paths: refused requests and what the backends answered (trap evidence); never a request
+            // another page caused (docs/security-hardening.md §1.5)
             // The challenge page answers 403 on every page of a challenged site, landing pages too: it counts
             // as refused only on a path that looks like an exploit, so trap mining never learns a site's pages.
             $refused = $denied || $unknown || (in_array($st, [403, 404, 410, 429, 444], true) && (!$challenged || $tags));
-            if ($host !== '' && ($refused || $ust > 0)) {
+            if (!$xs && $host !== '' && ($refused || $ust > 0)) {
                 $day = gmdate('Y-m-d', $ts);
                 $p = &$paths["$host|$path|$day"];
                 $p ??= ['total' => 0, 'refused' => 0, 'ust' => [], 'ips' => []];
@@ -222,25 +249,47 @@ final class SecScan
             foreach ($beh as $k => $v) { [$t, $a, $hour] = explode('|', $k, 3); self::merge('behaviour_hours', ['actor_type' => $t, 'actor' => $a, 'hour' => $hour], $v); }
             foreach ($paths as $k => $v) { [$h, $p, $day] = explode('|', $k, 3); self::merge('attack_paths', ['host' => $h, 'path' => $p, 'day' => $day], $v); }
         });
-        $days = (int)(Settings::get('trust', [])['authorised_days'] ?? 30);
-        foreach ($trust as $cidr => $source) {
+        $days = (int)(Settings::get('trust', [])['authorised_days'] ?? 7);
+        foreach ($trust as $cidr => $t) {
             if (IP::isPrivate(explode('/', $cidr)[0])) continue;
-            if ($source === 'cleared') {
+            if ($t['source'] === 'cleared') {
                 DB::q('UPDATE trusted_ips SET last_seen = now() WHERE ip = ?::cidr', [$cidr]);
                 continue;
             }
-            DB::q("INSERT INTO trusted_ips (ip, kind, source, last_seen, expires_at) VALUES (?::cidr, 'authorised', ?, now(), now() + make_interval(days => ?))
-                   ON CONFLICT (ip) DO UPDATE SET last_seen = now(), source = CASE WHEN trusted_ips.kind = 'trusted' THEN trusted_ips.source ELSE excluded.source END,
-                     expires_at = CASE WHEN trusted_ips.kind = 'trusted' THEN trusted_ips.expires_at ELSE excluded.expires_at END", [$cidr, $source, $days]);
+            // the authorisation applies to the sites it happened on; an entry that is global ('*': admin-trusted, or from
+            // before the scopes) stays global, a new site is added to the list
+            foreach (array_keys($t['scopes']) as $scope) {
+                DB::q("INSERT INTO trusted_ips (ip, kind, source, last_seen, expires_at, scopes) VALUES (?::cidr, 'authorised', ?, now(), now() + make_interval(days => ?), ARRAY[?]::text[])
+                       ON CONFLICT (ip) DO UPDATE SET last_seen = now(), source = CASE WHEN trusted_ips.kind = 'trusted' THEN trusted_ips.source ELSE excluded.source END,
+                         expires_at = CASE WHEN trusted_ips.kind = 'trusted' THEN trusted_ips.expires_at ELSE excluded.expires_at END,
+                         scopes = CASE WHEN trusted_ips.kind = 'trusted' OR '*' = ANY(trusted_ips.scopes) OR excluded.scopes[1] = ANY(trusted_ips.scopes) THEN trusted_ips.scopes
+                                       ELSE trusted_ips.scopes || excluded.scopes END", [$cidr, $t['source'], $days, $scope]);
+            }
+        }
+        // the nginx phase of a block (docs/security-hardening.md §11.1): what a blocked address still sent, and whether it looked like an attack
+        foreach ($nginxHits as $cidr => $h) {
+            DB::q('UPDATE blocks SET nginx_hits = nginx_hits + ?, nginx_attack_hits = nginx_attack_hits + ?, nginx_last_at = now() WHERE ip >>= ?::cidr AND expires_at > now()',
+                [(int)$h['n'], (int)($h['attack'] ?? 0), $cidr]);
+        }
+        foreach ($shadowHits as $k => $n) {
+            [$tid, $sip, $day] = explode('|', $k, 3);
+            DB::q('INSERT INTO trap_shadow_hits (trap_id, ip, day, hits) SELECT ?, ?::cidr, ?::date, ? WHERE EXISTS (SELECT 1 FROM traps WHERE id = ?)
+                   ON CONFLICT (trap_id, ip, day) DO UPDATE SET hits = trap_shadow_hits.hits + excluded.hits', [(int)$tid, $sip, $day, $n, (int)$tid]);
         }
         $blocked = 0;
+        $unblock = 0;
         foreach ($fastBlocks as $cidr => [$src, $why]) {
-            if (IP::neverBlocked($cidr) || Blocks::isBlocked($cidr) || Blocks::trusted(explode('/', $cidr)[0])) continue;
-            Blocks::add($cidr, $src, $why, null, true, 'system');
+            $lvl = Blocks::trustLevel(explode('/', $cidr)[0]);
+            if (IP::neverBlocked($cidr) || Blocks::isBlocked($cidr) || $lvl === 'trusted' || $lvl === 'authorised') continue;
+            // an active trap hit by an address that was an ordinary visitor before: a wrong trap, not an attacker
+            // (docs/security-hardening.md §4.2); nginx's own block goes with the next load of the snapshot
+            if ($src === 'trap' && preg_match('/\(trap (\d+)\)$/', $why, $tm) && Traps::ordinaryBefore($cidr)) { Traps::falseTrap((int)$tm[1], $cidr); $unblock++; continue; }
+            // an address authorised on some sites is blocked in nginx only, which its scoped exemption lifts there (§5)
+            Blocks::add($cidr, $src, $why, null, $lvl !== 'scoped', 'system');
             $blocked++;
         }
         foreach ($trapHits as $id => $n) DB::q('UPDATE traps SET hits = hits + ?, last_hit_at = now() WHERE id = ?', [$n, $id]);
-        if ($blocked || $trust) State::publish('blocked', 'trusted');
+        if ($blocked || $trust || $unblock) State::publish('blocked', 'trusted');
         return ['lines' => $lines, 'fast_blocks' => $blocked, 'trap_hits' => array_sum($trapHits)];
     }
 
@@ -278,6 +327,7 @@ final class SecScan
         DB::q('DELETE FROM trusted_ips WHERE expires_at IS NOT NULL AND expires_at < now()');
         DB::q('DELETE FROM cleared_ips WHERE expires_at IS NOT NULL AND expires_at < now()');
         DB::q("DELETE FROM ip_activity WHERE hour < now() - interval '30 days'");
+        DB::q("DELETE FROM block_history WHERE created_at < now() - interval '2 years'");   // the re-offence and precision figures need no more (docs/security-hardening.md §11.3)
         DB::q("DELETE FROM behaviour_hours WHERE hour < now() - interval '90 days'");
         DB::q("DELETE FROM attack_paths WHERE day < now() - interval '30 days'");
         DB::q("DELETE FROM risk_findings WHERE created_at < now() - interval '1 year'");
@@ -286,16 +336,42 @@ final class SecScan
         DB::q("DELETE FROM ai_calls WHERE at < now() - interval '30 days'");   // full requests and answers: 30 days
         DB::q("DELETE FROM ai_check_cache WHERE at < now() - interval '24 hours'");   // injection check results: 24 h
         DB::q("DELETE FROM expected_patterns WHERE until < now()");
+        // CAs an admin deleted keep their revocations until no release nginx may run (the live one, the
+        // one a rollback returns to) lists them, plus a day (docs/security-hardening.md §10.3)
+        if (($cur = Live::revision()) !== null) {
+            $keep = array_column($cur['document']['cas'] ?? [], 'id');
+            if (($prev = Live::previousRelease()) && ($pr = Live::revision($prev))) $keep = array_merge($keep, array_column($pr['document']['cas'] ?? [], 'id'));
+            DB::q("DELETE FROM cas WHERE deleted_at < now() - interval '1 day' AND NOT (id = ANY (CAST(? AS uuid[])))", ['{' . implode(',', $keep) . '}']);
+        }
 
         self::feedback();
+        Blocks::checkBreakers();   // the hourly breakers of the honeypots and the unknown-host rule (docs/security-hardening.md §3.1)
+        Blocks::rearmPersistent();   // blocks whose address kept attacking in the nginx phase (docs/security-hardening.md §11.1)
+        // AI blocks on one model (docs/security-hardening.md §7.1): said once by mail, shown on the dashboard, never switched off
+        if (AI::settings()['mode'] === 'enforce' && AI::configured('main') && !AI::configured('verify') && !self::state('verifier_warned')) {
+            Notify::event('health', 'AI blocks rest on one model', "This box blocks on the verdicts of one model. Set a verification model under Settings → Models: "
+                . "an attacker then has to fool two models, and a mistake of one is caught by the other. Nothing was switched off.", 'verifier-missing');
+            self::setState('verifier_warned', ['at' => gmdate('c')]);
+        }
 
         // candidates: untrusted addresses with enough evidence in 24 h for their blocking aggressiveness (Blocks::EVIDENCE)
         $rows = DB::all("SELECT ip::text AS ip, jsonb_agg(data) AS d FROM ip_activity WHERE hour > now() - interval '24 hours' GROUP BY ip");
         $cands = [];
+        $perKey = [];   // every untrusted key with its sums, for the network subjects (docs/security-hardening.md §3.2)
         $need = Blocks::evidenceNeeded();
+        // judged in the last 6 hours: not again, unless its evidence doubled or it gained an exploit tag it did
+        // not have (docs/security-hardening.md §1.6); verdicts without a score keep the 6 hours
+        $judged = function (string $subject, array $sum): bool {
+            $last = DB::one("SELECT evidence FROM ai_verdicts WHERE kind = 'verdict' AND subject = ? AND created_at > now() - interval '6 hours' ORDER BY id DESC LIMIT 1", [$subject]);
+            if (!$last) return false;
+            $ev = (array)(json_dec($last['evidence']) ?? []);
+            $score = (float)($ev['evidence_score'] ?? 0);
+            $newTags = array_diff(array_keys($sum['tags']), array_keys((array)($ev['exploit_tags'] ?? [])));
+            return !($score > 0 && $sum['evidence'] >= 2 * $score) && !$newTags;
+        };
         foreach ($rows as $r) {
             $sum = ['req' => 0, 'denied' => 0, 's404' => 0, 's5xx' => 0, 'unknown' => 0, 'exploits' => 0, 'posts' => 0, 'bytes' => 0, 'ust401' => 0,
-                'tags' => [], 'paths' => [], 'uas' => [], 'sites' => [], 'out' => []];
+                'xs_req' => 0, 'tags' => [], 'paths' => [], 'uas' => [], 'sites' => [], 'out' => []];
             $hours = json_dec($r['d']);
             foreach ($hours as $h) foreach ($sum as $k => $_) {
                 if (is_array($_)) foreach ((array)($h[$k] ?? []) as $x => $n) $sum[$k][$x] = ($sum[$k][$x] ?? 0) + (is_int($n) ? $n : 1);
@@ -305,10 +381,19 @@ final class SecScan
             $ip = explode('/', $r['ip'])[0];
             if (IP::neverBlocked($r['ip'])) continue;
             $sum['evidence'] = Blocks::evidence(['probes' => $sum['unknown'], 'exploits' => $sum['exploits'], 'denied' => $sum['denied'], 'not_found' => $sum['s404']], $need);
+            if (Blocks::isBlocked($r['ip']) || in_array(Blocks::trustLevel($ip), ['trusted', 'authorised'], true)) continue;   // authorised on some sites: judged, blocked in nginx only (§5)
+            $perKey[$r['ip']] = $sum;
             if ($sum['evidence'] < 1) continue;   // not yet: judged once the evidence suffices (no verdict now, so no 6-hour pause)
-            if (Blocks::isBlocked($r['ip']) || Blocks::trusted($ip)) continue;
-            if (DB::val("SELECT 1 FROM ai_verdicts WHERE kind = 'verdict' AND subject = ? AND created_at > now() - interval '6 hours'", [$r['ip']])) continue;
+            if ($judged($r['ip'], $sum)) continue;
             $cands[$r['ip']] = $sum;
+        }
+        // siblings of one network with one signature are one subject, whatever each one did alone
+        foreach (self::networkSubjects($perKey) as $net => $ns) {
+            if (Blocks::isBlocked($net)) continue;
+            $ns['evidence'] = Blocks::evidence(['probes' => $ns['unknown'], 'exploits' => $ns['exploits'], 'denied' => $ns['denied'], 'not_found' => $ns['s404']], $need);
+            if ($ns['evidence'] < 1 || $judged($net, $ns)) continue;
+            foreach ($ns['members'] as $k) unset($cands[$k]);
+            $cands[$net] = $ns;
         }
         uasort($cands, fn($a, $b) => $b['evidence'] <=> $a['evidence']);
         $cands = array_slice($cands, 0, 100, true);
@@ -326,9 +411,12 @@ final class SecScan
                 $outcomes = [];
                 foreach ($s['out'] as $o => $n) { $o = preg_replace('/^(trap(-shadow)?):\d+$/', '$1', (string)$o) ?? (string)$o; $outcomes[$o] = ($outcomes[$o] ?? 0) + $n; }
                 arsort($outcomes);
-                $all[$cidr] = ['subject' => $ps->of('ip', $cidr), 'requests' => $s['req'], 'denied' => $s['denied'], 'not_found' => $s['s404'],
+                $all[$cidr] = ['subject' => $ps->of(isset($s['members']) ? 'net' : 'ip', $cidr), 'addresses' => (int)($s['addresses'] ?? 1),
+                    'requests' => $s['req'], 'denied' => $s['denied'], 'not_found' => $s['s404'],
                     'server_errors' => $s['s5xx'], 'posts' => $s['posts'], 'bytes_sent' => $s['bytes'], 'active_hours' => $s['active_hours'],
                     'unknown_host_names' => $s['unknown'], 'backend_401_403' => $s['ust401'], 'sites' => count($s['sites']), 'exploit_tags' => $s['tags'],
+                    // requests a browser made while following another page: never a reason (docs/security-hardening.md §1.5)
+                    'cross_site_subresource_requests' => $s['xs_req'], 'evidence_score' => round($s['evidence'], 2),
                     // how nginx answered (counts per outcome: public, denied, blocked, lan, cert, trap:…, unknown-…)
                     'outcomes' => array_slice($outcomes, 0, 8, true),
                     'paths' => array_map(fn($p, $n) => [AI::scrubPath((string)$p), $n], array_slice(array_keys($s['paths']), 0, 12), array_slice(array_values($s['paths']), 0, 12)),
@@ -348,7 +436,9 @@ final class SecScan
                 unset($sj);
                 $sys = 'You assess traffic seen by a reverse proxy in the last 24 hours. For each subject decide: "block" for a clear attack '
                     . '(vulnerability scanning, exploit attempts, credential stuffing, probing for secrets, attempts to manipulate an AI), "watch" when suspicious but unclear, "benign" '
-                    . 'for normal users, crawlers or monitoring. Answer only JSON: {"verdicts":[{"subject":"ip-1","verdict":"block|watch|benign",'
+                    . 'for normal users, crawlers or monitoring. "cross_site_subresource_requests" counts requests a browser made while following another web page '
+                    . '(images, scripts or frames there); any page can cause them, so they are never a reason to block. "addresses" above 1 means one network of that many '
+                    . 'addresses with one signature (a subject net-N), judged and blocked as one. Answer only JSON: {"verdicts":[{"subject":"ip-1","verdict":"block|watch|benign",'
                     . '"confidence":0.0-1.0,"reason":"one short sentence"}]}' . AI::UNTRUSTED_NOTE;
                 try {
                     [$ans, $callId] = AI::call('main', 'scan', $sys, ['subjects' => $subjects], $ps, 'verdicts', ($bi + 1) . '/' . count($batches));   // logged in the AI log
@@ -364,9 +454,16 @@ final class SecScan
                     $answered[$cidr] = true;
                     $verdict = in_array($v['verdict'] ?? '', ['block', 'watch', 'benign'], true) ? $v['verdict'] : 'watch';
                     $conf = max(0.0, min(1.0, (float)($v['confidence'] ?? 0)));
-                    $ip = explode('/', $cidr)[0];
+                    $isNet = isset($cands[$cidr]['members']);
+                    $ip = $isNet ? $cidr : explode('/', $cidr)[0];   // a network subject is blocked as its network
                     $ev = array_values(array_filter($subjects, fn($s) => $s['subject'] === $v['subject']))[0] ?? [];
                     $entries[$cidr] = ['v' => $v, 'verdict' => $verdict, 'conf' => $conf, 'ip' => $ip, 'ev' => $ev, 'why' => Blocks::guard($ip, $verdict, $conf)];
+                    // a watch verdict locks: the browser challenge on every site until it is solved (docs/security-hardening.md §1.6)
+                    if (!$isNet && $verdict === 'watch' && $conf >= Blocks::minConfidence() && !empty($ai['watch_locks']) && !IP::neverBlocked($cidr)
+                        && !in_array(Blocks::trustLevel($ip), ['trusted', 'authorised'], true)
+                        && State::lock(IP::clientKey($ip), (int)$ai['lock_hours'])) {
+                        $entries[$cidr]['why'] = 'watch (locked)';
+                    }
                 }
                 // the verifier: an independent second opinion on every block (same evidence, not the first verdict)
                 $toVerify = array_filter($entries, fn($e) => $e['why'] === null);
@@ -401,6 +498,51 @@ final class SecScan
         return $stats;
     }
 
+    /** Sibling client keys of one network before they count as one subject (docs/security-hardening.md §3.2). */
+    public const NET_MIN = 8;
+
+    /**
+     * Network subjects (docs/security-hardening.md §3.2): the keys of one IPv6 /48 or IPv4 /24 are
+     * judged, blocked and counted as one when at least NET_MIN of them show suspicious evidence and
+     * share a signature: the same user-agent product in half of them, or one path in half of them.
+     * $perKey: client cidr → its 24-hour sums (untrusted keys only). Returns network cidr → the
+     * summed counts, with members and addresses.
+     */
+    public static function networkSubjects(array $perKey): array
+    {
+        $groups = [];
+        foreach ($perKey as $cidr => $s) {
+            if (((int)$s['exploits'] + (int)$s['unknown'] + (int)$s['denied'] + (int)$s['s404']) === 0) continue;
+            $net = IP::normCidr(explode('/', $cidr)[0] . (str_contains($cidr, ':') ? '/48' : '/24'));
+            if ($net) $groups[$net][$cidr] = $s;
+        }
+        $out = [];
+        foreach ($groups as $net => $members) {
+            if (count($members) < self::NET_MIN) continue;
+            $uaCount = []; $pathCount = [];
+            foreach ($members as $s) {
+                $uas = (array)($s['uas'] ?? []);
+                arsort($uas);
+                $product = AI::productName((string)(array_key_first($uas) ?? '')) ?? '(none)';
+                $uaCount[$product] = ($uaCount[$product] ?? 0) + 1;
+                foreach (array_keys((array)($s['paths'] ?? [])) as $p) $pathCount[$p] = ($pathCount[$p] ?? 0) + 1;
+            }
+            $half = count($members) / 2;
+            if (max($uaCount) < $half && (!$pathCount || max($pathCount) < $half)) continue;
+            $sum = ['req' => 0, 'denied' => 0, 's404' => 0, 's5xx' => 0, 'unknown' => 0, 'exploits' => 0, 'posts' => 0, 'bytes' => 0, 'ust401' => 0,
+                'xs_req' => 0, 'tags' => [], 'paths' => [], 'uas' => [], 'sites' => [], 'out' => [], 'active_hours' => 0];
+            foreach ($members as $s) {
+                $hours = (int)($s['active_hours'] ?? 0);
+                $sum = self::add($sum, array_diff_key($s, ['active_hours' => 1, 'evidence' => 1]));
+                $sum['active_hours'] = max($sum['active_hours'], $hours);
+            }
+            $sum['members'] = array_keys($members);
+            $sum['addresses'] = count($members);
+            $out[$net] = $sum;
+        }
+        return $out;
+    }
+
     public const FEEDBACK_SHARE = 0.2;   // more than 20 % of the AI blocks removed by admins …
     public const FEEDBACK_MIN = 5;       // … of at least 5 in 7 days: the AI switches itself to dry-run
 
@@ -421,9 +563,9 @@ final class SecScan
         if ($ai['mode'] !== 'enforce') return null;
         $scan = Settings::get('scan', []);
         $since = is_string($scan['feedback_since'] ?? null) && strtotime($scan['feedback_since']) ? $scan['feedback_since'] : null;
-        $r = DB::one("SELECT count(*) AS blocks, count(*) FILTER (WHERE removed_by IS NOT NULL AND removed_by NOT LIKE 'system%') AS removed
-                      FROM block_history WHERE source = 'ai' AND created_at > greatest(now() - interval '7 days', coalesce(CAST(? AS timestamptz), '-infinity'))", [$since]);
-        $blocks = (int)$r['blocks']; $removed = (int)$r['removed'];
+        // the same figures the AI log header and the Addresses tab show (docs/security-hardening.md §9)
+        $r = Blocks::precision(7, $since)['sources']['ai'] ?? ['blocks' => 0, 'removed' => 0];
+        $blocks = $r['blocks']; $removed = $r['removed'];
         if ($blocks < self::FEEDBACK_MIN || $removed <= self::FEEDBACK_SHARE * $blocks) return null;
         $ai['mode'] = 'dry-run';
         Settings::set('ai', $ai);
@@ -444,7 +586,9 @@ final class SecScan
     {
         if (!AI::available('verify')) return [[], null, true];
         try {
-            [$ans, $id] = AI::call('verify', 'verify', $sys . AI::VERIFY_NOTE, ['subjects' => $subjects], $ps, 'verdicts', $batch);
+            // its own framing, not the main prompt (docs/security-hardening.md §7.3); $sys is kept for the AI log's reader
+            $vsys = AI::verifyPrompt('traffic verdicts', '{"verdicts":[{"subject":"ip-1","verdict":"block|watch|benign","confidence":0.0-1.0,"reason":"one short sentence"}]}');
+            [$ans, $id] = AI::call('verify', 'verify', $vsys, ['subjects' => $subjects], $ps, 'verdicts', $batch);
         } catch (Throwable) {
             return [[], null, true];   // the AI log has the error
         }

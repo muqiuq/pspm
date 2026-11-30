@@ -247,7 +247,9 @@ final class Behaviour
             $failed = false;
             try {
                 if (!AI::available('verify')) throw new RuntimeException('verification model not available');
-                [$vans, $verifyCall] = AI::call('verify', 'verify', $sys . AI::VERIFY_NOTE, ['findings' => array_values($vb)], $ps, 'assessments', ($vi + 1) . '/' . count($vBatches));
+                $vsys = AI::verifyPrompt('behaviour assessments', '{"assessments":[{"finding":"f-1","class":"attack|risky|normal","category":"' . implode('|', array_keys(self::PATTERNS))
+                    . '|other","risk":0-100,"confidence":0.0-1.0,"reason":"short","suggested_action":"short"}]}');
+                [$vans, $verifyCall] = AI::call('verify', 'verify', $vsys, ['findings' => array_values($vb)], $ps, 'assessments', ($vi + 1) . '/' . count($vBatches));
                 foreach ((array)($vans['assessments'] ?? []) as $x) {
                     if (!is_array($x) || !preg_match('/^f-(\d+)$/', (string)($x['finding'] ?? ''), $m) || !isset($vb[(int)$m[1]]) || isset($verified[(int)$m[1]])) continue;
                     $verified[(int)$m[1]] = ['class' => (string)($x['class'] ?? ''), 'confidence' => max(0.0, min(1.0, (float)($x['confidence'] ?? 0))), 'reason' => (string)($x['reason'] ?? '')];
@@ -282,7 +284,8 @@ final class Behaviour
                     $vv = $verified[$i] ?? null;
                     $ok = !isset($toVerify[$i]) || ($vv && $vv['class'] === 'attack' && $vv['confidence'] >= Blocks::minConfidence());   // the verifier agrees
                     if (isset($toVerify[$i])) $assessment['verifier'] = $vv ?? ['error' => $verifyFailed ? 'no answer from the verification model' : 'not in the answer'];
-                    if ($why === null && $ok && Blocks::auto($ip, 'behaviour', self::PATTERNS[$c['pattern']] . ' (attack' . ($vv ? ', verified' : '') . ')', $runBlocks) === 'blocked') { $status = 'blocked'; $st['blocked']++; }
+                    // only an attack on a backend's login goes to the firewall; volume patterns stay in nginx (docs/security-hardening.md §6)
+                    if ($why === null && $ok && Blocks::auto($ip, 'behaviour', self::PATTERNS[$c['pattern']] . ' (attack' . ($vv ? ', verified' : '') . ')', $runBlocks, $c['pattern'] === 'brute_force') === 'blocked') { $status = 'blocked'; $st['blocked']++; }
                     elseif ($why !== null || $conf === null || !$ok) $deadline = gmdate('c', time() + 3600 * (int)$ai['reaction_hours']);
                 } else {
                     $deadline = gmdate('c', time() + 3600 * (int)$ai['reaction_hours']);
@@ -317,11 +320,15 @@ final class Behaviour
             if ($left <= 0) {
                 $ip = explode('/', $f['actor'])[0];
                 $why = Blocks::guard($ip, 'block', 1.0, false);   // the missing reaction is the decision
-                $out = $why ?? Blocks::auto($ip, 'behaviour', 'risky behaviour, no reaction: ' . self::PATTERNS[$f['pattern']], $runBlocks);
-                DB::q("UPDATE risk_findings SET status = ?, note = ?, updated_at = now() WHERE id = ?", [$out === 'blocked' ? 'blocked' : 'closed', "deadline: $out", $f['id']]);
+                // the firewall only for an assessed attack on a backend's login; volume patterns and findings nobody
+                // assessed stay in nginx (docs/security-hardening.md §6)
+                $fw = $f['pattern'] === 'brute_force' && $f['confidence'] !== null;
+                $out = $why ?? Blocks::auto($ip, 'behaviour', 'risky behaviour, no reaction: ' . self::PATTERNS[$f['pattern']], $runBlocks, $fw);
+                DB::q("UPDATE risk_findings SET status = ?, note = ?, updated_at = now() WHERE id = ?", [$out === 'blocked' ? 'blocked' : 'closed', "deadline: $out" . ($out === 'blocked' && !$fw ? ' (nginx only)' : ''), $f['id']]);
                 if ($out === 'blocked') {
                     $st['blocked']++;
-                    Notify::event('findings', 'Blocked (no reaction): ' . self::describe($f['actor_type'], $f['actor']), "Finding #{$f['id']}: nobody reacted, so the address is now blocked.", "finding:{$f['id']}:blocked");
+                    Notify::event('findings', 'Blocked (no reaction): ' . self::describe($f['actor_type'], $f['actor']),
+                        "Finding #{$f['id']}: nobody reacted, so the address is now blocked" . ($fw ? ' on every port.' : ' in nginx (not at the firewall).'), "finding:{$f['id']}:blocked");
                 }
             }
         }

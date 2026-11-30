@@ -32,7 +32,7 @@ final class McpRead
             self::getStatus(), self::listOpenChanges(), self::getOpenDiff(), self::listChanges(), self::getRevision(), self::getLiveFile(),
             self::listSites(), self::getSite(), self::listBackends(), self::getBackend(),
             self::listAccess(), self::listCertificates(),
-            self::getSecurity(), self::getAiLog(),
+            self::getSecurity(), self::getAddress(), self::getAiLog(),
             self::getActivity(), self::listApplies(), self::getApplyLog(),
             self::getSettings(), self::listSigninProviders(), self::listUsers(), self::listBackups(),
             self::readHelp(),
@@ -787,7 +787,7 @@ final class McpRead
                     'cas' => fn(array $a, int $budget) => self::byOffset("SELECT c.id, c.name, c.subject_cn, c.fingerprint_sha256, c.not_after,
                             coalesce(c.key_wrapped, '') <> '' AS can_issue, c.trusted, c.created_by, c.created_at,
                             (SELECT count(*) FROM client_certs x WHERE x.ca_id = c.id AND x.revoked_at IS NULL AND x.not_after > now()) AS active
-                        FROM cas c ORDER BY c.name", [], $a, fn($r) => ['id' => $r['id'], 'name' => $r['name'], 'subject_cn' => $r['subject_cn'],
+                        FROM cas c WHERE c.deleted_at IS NULL ORDER BY c.name", [], $a, fn($r) => ['id' => $r['id'], 'name' => $r['name'], 'subject_cn' => $r['subject_cn'],
                             'fingerprint_sha256' => $r['fingerprint_sha256'], 'not_after' => self::iso($r['not_after']), 'can_issue' => $r['can_issue'],
                             'trusted' => $r['trusted'], 'trusted_by_nginx' => isset($liveCas[$r['id']]), 'active_certificates' => (int)$r['active'],
                             'created_by' => $r['created_by'], 'created_at' => self::iso($r['created_at'])], $budget),
@@ -830,8 +830,12 @@ final class McpRead
                 'kind' => ['type' => 'string', 'enum' => ['blocks', 'block_history', 'blocklists', 'trusted', 'traps', 'verdicts', 'findings'],
                     'description' => 'Only this list. Needed with cursor.'],
             ] + self::period('blocks, history entries, verdicts and findings created') + self::paging()],
-            'output' => 'scan {mode, ai_model, aggressiveness, log_read_at, analysis_at, analysis_running, ai_calls_24h, daily_cap, breaker_tripped}, and per list '
-                . '{items, next_cursor}: blocks [{ip, source, firewall, expires_at, created_by, created_at, untrusted {reason}}], block_history [{id, ip, source, '
+            'output' => 'scan {mode, ai_model, aggressiveness, log_read_at, analysis_at, analysis_running, ai_calls_24h, daily_cap, breaker_tripped (the decisions paused), '
+                . 'breakers {decisions|trap|unknown-host: {at, until, trips}} (only the ones pausing now), figures {days, blocked_now {total, firewall, nginx_phase, '
+                . 'nginx_only, persistent, attacking}, per_day {date: {source: n}}, reoffence {1|2|3: {expired, again, rate}}, rearmed, repeat_offenders, networks [{net, '
+                . 'addresses}], trust {trusted, authorised, scoped}, cleared, banned, precision {sources {source: {blocks, removed, share}}, models {...}}}}, and per list '
+                . '{items, next_cursor}: blocks [{ip, source, firewall, expires_at, firewall_until (null: the firewall for the whole block), nginx_hits, nginx_attack_hits, '
+                . 'nginx_last_at (what the address sent while blocked), created_by, created_at, untrusted {reason}}], block_history [{id, ip, source, '
                 . 'duration_secs, created_by, created_at, removed_at, removed_by, removed_reason, untrusted {reason}}], blocklists [{id, name, url, format, field, '
                 . 'mode, enabled, refresh_hours, auth_header_set, last_fetch_at, last_ok_at, status {level, message, entries, refused, http}, held}], trusted [{ip, '
                 . 'kind, source, note, last_seen, expires_at}], traps [{id, kind, state, track, pinned, votes, attackers, hits, score, rank, last_hit_at, created_by, '
@@ -852,14 +856,22 @@ final class McpRead
                 $scan = ['mode' => $ai['mode'], 'ai_model' => AI::configured() ? $ai['model'] : null, 'aggressiveness' => Blocks::aggressiveness(),
                     'log_read_at' => self::iso($run['started_at'] ?? null), 'analysis_at' => self::iso($an['started_at'] ?? null),
                     'analysis_running' => $an !== null && $an['finished_at'] === null, 'ai_calls_24h' => AI::callsToday(), 'daily_cap' => (int)$ai['daily_cap'],
-                    'breaker_tripped' => (bool)(Settings::get('scan', [])['breaker_tripped'] ?? false)];
+                    'breaker_tripped' => Blocks::decisionsPaused(),
+                    // the figures of Security → Addresses (docs/security-hardening.md §11.3): phases, re-offence, persistence, precision
+                    'figures' => Addresses::figures(30),
+                    // breakers per source (docs/security-hardening.md §3.1): group → {at, until, trips}, only the ones pausing now
+                    'breakers' => array_map(fn($p) => ['at' => self::iso($p['at'] ?? null), 'until' => self::iso($p['until'] ?? null), 'trips' => (int)($p['trips'] ?? 1)],
+                        array_filter(array_map(fn($g) => Blocks::paused($g), array_combine(array_keys(Blocks::BREAKER_GROUPS), array_keys(Blocks::BREAKER_GROUPS)))))];
                 $period = function (string $col) use ($a): array { $w = []; $p = []; self::between($a, $col, $w, $p); return [$w, $p]; };
                 return ['scan' => $scan] + self::sections($a, [
                     'blocks' => function (array $a, int $budget) use ($period) {
                         [$w, $p] = $period('created_at');
-                        return self::byOffset('SELECT ip::text AS ip, source, reason, firewall, expires_at, created_by, created_at FROM blocks'
+                        return self::byOffset('SELECT ip::text AS ip, source, reason, firewall, expires_at, created_by, created_at, firewall_until, nginx_hits, nginx_attack_hits, nginx_last_at FROM blocks'
                             . self::where(['expires_at > now()', ...$w]) . ' ORDER BY created_at DESC, ip', $p, $a, fn($r) => ['ip' => $r['ip'], 'source' => $r['source'],
-                                'firewall' => $r['firewall'], 'expires_at' => self::iso($r['expires_at']), 'created_by' => $r['created_by'],
+                                'firewall' => $r['firewall'], 'expires_at' => self::iso($r['expires_at']),
+                                // the firewall phase and the nginx phase (docs/security-hardening.md §11.1): firewall_until null = the whole block
+                                'firewall_until' => self::iso($r['firewall_until']), 'nginx_hits' => (int)$r['nginx_hits'], 'nginx_attack_hits' => (int)$r['nginx_attack_hits'],
+                                'nginx_last_at' => self::iso($r['nginx_last_at']), 'created_by' => $r['created_by'],
                                 'created_at' => self::iso($r['created_at']), 'untrusted' => ['reason' => Mcp::untrusted($r['reason'], 300)]], $budget);
                     },
                     'block_history' => function (array $a, int $budget) use ($period) {
@@ -880,8 +892,10 @@ final class McpRead
                                     'entries' => $st['entries'] ?? null, 'refused' => $st['refused'] ?? null, 'http' => $st['http'] ?? null],
                                 'held' => json_dec($r['held'])];
                         }, $budget),
-                    'trusted' => fn(array $a, int $budget) => self::byOffset('SELECT ip::text AS ip, kind, source, note, last_seen, expires_at, created_at FROM trusted_ips
+                    'trusted' => fn(array $a, int $budget) => self::byOffset('SELECT ip::text AS ip, kind, source, note, last_seen, expires_at, created_at, scopes FROM trusted_ips
                         ORDER BY kind DESC, last_seen DESC, ip', [], $a, fn($r) => ['ip' => $r['ip'], 'kind' => $r['kind'], 'source' => $r['source'], 'note' => $r['note'],
+                            // the sites an authorisation applies to (site ids; "*": every site), docs/security-hardening.md §5
+                            'scopes' => array_values(array_filter(explode(',', trim((string)$r['scopes'], '{}')))),
                             'last_seen' => self::iso($r['last_seen']), 'expires_at' => self::iso($r['expires_at']), 'created_at' => self::iso($r['created_at'])], $budget),
                     'traps' => fn(array $a, int $budget) => self::byOffset("SELECT id, host, kind, path, state, track, pinned, votes, attackers, hits, score, rank,
                             last_hit_at, note, created_by, created_at FROM traps
@@ -916,6 +930,93 @@ final class McpRead
                 ]);
             },
         ];
+    }
+
+    private static function getAddress(): array
+    {
+        return [
+            'name' => 'get_address',
+            'title' => 'Address record',
+            'description' => 'The record of one address or network, as Security → Addresses shows it: trust, cleared and ban state; its blocks (firewall phase and nginx '
+                . 'phase, what it sent while blocked); the block history with escalation steps and re-arms; AI verdicts; behaviour findings; the activity of the last 30 '
+                . 'days per hour and in total (requests, refused, not found, exploit tags, outcomes, cross-site requests); refused paths and honeypot hits; failed '
+                . 'sign-ins; first and last seen. For a network, the records of every address in it.' . self::UNTRUSTED . self::READ_TOKEN_ONLY,
+            'group' => 'security', 'kind' => 'read', 'role' => 'viewer', 'page' => '/security?tab=addresses', 'outsider' => true,
+            'input' => ['type' => 'object', 'required' => ['address'], 'properties' => [
+                'address' => ['type' => 'string', 'maxLength' => 60, 'description' => 'An IP address (an IPv6 address is looked up as its /64, the key the proxy uses) or a network in CIDR form.'],
+            ]],
+            'output' => 'cidr, is_network, never_blocked, trust_level (trusted|authorised|scoped|null), first_seen, last_seen, trust [{ip, kind, source, scopes, note, last_seen, '
+                . 'expires_at}], cleared [{ip, scope, site, link, expires_at}], banned [{ip, expires_at, untrusted {reason}}], blocks [{ip, source, firewall, expires_at, '
+                . 'firewall_until, nginx_hits, nginx_attack_hits, nginx_last_at, created_by, created_at, untrusted {reason}}], history [{id, ip, source, step (1: a day, 2: a '
+                . 'week, 3: 90 days), duration_secs, created_by, created_at, removed_at, removed_by, removed_reason, untrusted {reason}}], rearms, verdicts [{id, kind, verdict, '
+                . 'confidence, outcome, model, created_at, verify_verdict, verify_confidence, verify_model, untrusted {reason, verify_reason}}], findings [{id, pattern, class, '
+                . 'risk, confidence, authorised, status, deadline, acted_by, acted_at, note, created_at}], activity {totals {req, denied, s404, exploits, unknown, xs_req, posts, '
+                . 'bytes}, hours [{hour, req, denied, s404, exploits, xs_req}], tags {tag: n}, outcomes {outcome: n}, sites [name], addresses, first_at, last_at, untrusted '
+                . '{paths {path: n}, user_agents {ua: n}}}, refused_paths [{day, refused, trap, untrusted {host, path}}], trap_hits, login_failures {count, first_at, last_at}.',
+            'example_call' => ['address' => '203.0.113.66'],
+            'example_answer' => ['cidr' => '203.0.113.66/32', 'is_network' => false, 'never_blocked' => false, 'trust_level' => null, 'first_seen' => '2026-11-28T06:00:00Z',
+                'last_seen' => '2026-11-29T08:01:00Z', 'trust' => [], 'cleared' => [], 'banned' => [],
+                'blocks' => [['ip' => '203.0.113.66/32', 'source' => 'trap', 'firewall' => true, 'expires_at' => '2026-11-30T08:01:00Z', 'firewall_until' => '2026-11-29T20:01:00Z',
+                    'nginx_hits' => 0, 'nginx_attack_hits' => 0, 'nginx_last_at' => null, 'created_by' => 'system', 'created_at' => '2026-11-29T08:01:00Z',
+                    'untrusted' => ['reason' => 'honeypot hit: app.example.test/.env (trap 3)']]],
+                'history' => [['id' => 91, 'ip' => '203.0.113.66/32', 'source' => 'trap', 'step' => 1, 'duration_secs' => 86400, 'created_by' => 'system',
+                    'created_at' => '2026-11-29T08:01:00Z', 'removed_at' => null, 'removed_by' => null, 'removed_reason' => null, 'untrusted' => ['reason' => 'honeypot hit: app.example.test/.env (trap 3)']]],
+                'rearms' => 0, 'verdicts' => [], 'findings' => [],
+                'activity' => ['totals' => ['req' => 14, 'denied' => 13, 's404' => 0, 'exploits' => 14, 'unknown' => 0, 'xs_req' => 0, 'posts' => 0, 'bytes' => 2800],
+                    'hours' => [['hour' => '2026-11-29T08:00:00Z', 'req' => 14, 'denied' => 13, 's404' => 0, 'exploits' => 14, 'xs_req' => 0]], 'tags' => ['env' => 14],
+                    'outcomes' => ['blocked' => 13, 'trap' => 1], 'sites' => ['app'], 'addresses' => 1, 'first_at' => '2026-11-29T08:00:00Z', 'last_at' => '2026-11-29T08:00:00Z',
+                    'untrusted' => ['paths' => ['/.env' => 14], 'user_agents' => ['python-requests/2.31' => 14]]],
+                'refused_paths' => [['day' => '2026-11-29', 'refused' => 14, 'trap' => true, 'untrusted' => ['host' => 'app.example.test', 'path' => '/.env']]],
+                'trap_hits' => 1, 'login_failures' => ['count' => 0, 'first_at' => null, 'last_at' => null]],
+            'errors' => ['address' => 'Not an address or network.'],
+            'annotations' => ['openWorldHint' => false],
+            'handler' => function (array $a, McpContext $ctx): array {
+                $cidr = Addresses::normalise((string)($a['address'] ?? ''));
+                if ($cidr === null) throw new McpToolError('Not an address or network.');
+                $r = Addresses::record($cidr);
+                $ts = fn(array $row, array $keys) => array_map(fn($k) => self::iso($row[$k] ?? null), array_combine($keys, $keys));
+                return [
+                    'cidr' => $r['cidr'], 'is_network' => $r['is_network'], 'never_blocked' => $r['never_blocked'], 'trust_level' => $r['trust_level'],
+                    'first_seen' => self::iso($r['first_seen']), 'last_seen' => self::iso($r['last_seen']),
+                    'trust' => array_map(fn($t) => ['ip' => $t['ip'], 'kind' => $t['kind'], 'source' => $t['source'], 'scopes' => array_values(array_filter(explode(',', trim((string)$t['scopes'], '{}')))),
+                        'note' => $t['note']] + $ts($t, ['last_seen', 'expires_at']), $r['trust']),
+                    'cleared' => array_map(fn($c) => ['ip' => $c['ip'], 'scope' => $c['scope'], 'site' => $c['site'], 'link' => $c['link']] + $ts($c, ['expires_at']), $r['cleared']),
+                    'banned' => array_map(fn($b) => ['ip' => $b['ip'], 'untrusted' => ['reason' => Mcp::untrusted($b['reason'], 300)]] + $ts($b, ['expires_at']), $r['banned']),
+                    'blocks' => array_map(fn($b) => ['ip' => $b['ip'], 'source' => $b['source'], 'firewall' => $b['firewall'], 'nginx_hits' => (int)$b['nginx_hits'],
+                        'nginx_attack_hits' => (int)$b['nginx_attack_hits'], 'created_by' => $b['created_by'], 'untrusted' => ['reason' => Mcp::untrusted($b['reason'], 300)]]
+                        + $ts($b, ['expires_at', 'firewall_until', 'nginx_last_at', 'created_at']), $r['blocks']),
+                    'history' => array_map(fn($h) => ['id' => (int)$h['id'], 'ip' => $h['ip'], 'source' => $h['source'], 'step' => $h['step'], 'duration_secs' => (int)$h['duration_secs'],
+                        'created_by' => $h['created_by'], 'removed_by' => $h['removed_by'], 'removed_reason' => $h['removed_reason'], 'untrusted' => ['reason' => Mcp::untrusted($h['reason'], 300)]]
+                        + $ts($h, ['created_at', 'removed_at']), $r['history']),
+                    'rearms' => $r['rearms'],
+                    'verdicts' => array_map(fn($v) => ['id' => (int)$v['id'], 'kind' => $v['kind'], 'verdict' => $v['verdict'], 'confidence' => $v['confidence'] === null ? null : round((float)$v['confidence'], 3),
+                        'outcome' => $v['outcome'], 'model' => $v['model'], 'verify_verdict' => $v['verify_verdict'],
+                        'verify_confidence' => $v['verify_confidence'] === null ? null : round((float)$v['verify_confidence'], 3), 'verify_model' => $v['verify_model'],
+                        'untrusted' => ['reason' => Mcp::untrusted($v['reason'], 500), 'verify_reason' => Mcp::untrusted($v['verify_reason'], 500)]] + $ts($v, ['created_at']), $r['verdicts']),
+                    'findings' => array_map(fn($f) => ['id' => (int)$f['id'], 'pattern' => $f['pattern'], 'class' => $f['class'], 'risk' => (int)$f['risk'],
+                        'confidence' => $f['confidence'] === null ? null : round((float)$f['confidence'], 3), 'authorised' => $f['authorised'], 'status' => $f['status'],
+                        'acted_by' => $f['acted_by'], 'note' => $f['note']] + $ts($f, ['deadline', 'acted_at', 'created_at']), $r['findings']),
+                    'activity' => ['totals' => $r['activity']['totals'],
+                        'hours' => array_map(fn($h) => ['hour' => self::iso($h['hour']), 'req' => $h['req'], 'denied' => $h['denied'], 's404' => $h['s404'], 'exploits' => $h['exploits'], 'xs_req' => $h['xs_req']], $r['activity']['hours']),
+                        'tags' => (object)$r['activity']['tags'], 'outcomes' => (object)$r['activity']['outcomes'],
+                        'sites' => array_values(array_map(fn($s) => (string)(DB::val('SELECT name FROM sites WHERE id = ?', [$s]) ?? $s), $r['activity']['sites'])),
+                        'addresses' => $r['activity']['addresses'], 'first_at' => self::iso($r['activity']['first_at']), 'last_at' => self::iso($r['activity']['last_at']),
+                        'untrusted' => ['paths' => (object)self::untrustedKeys($r['activity']['paths'], 200), 'user_agents' => (object)self::untrustedKeys($r['activity']['user_agents'], 150)]],
+                    'refused_paths' => array_map(fn($p) => ['day' => $p['day'], 'refused' => (int)$p['refused'], 'trap' => (bool)$p['trap'],
+                        'untrusted' => ['host' => Mcp::untrusted($p['host'], 253), 'path' => Mcp::untrusted($p['path'], 200)]], $r['refused_paths']),
+                    'trap_hits' => $r['trap_hits'],
+                    'login_failures' => ['count' => $r['login_failures']['count']] + $ts($r['login_failures'], ['first_at', 'last_at']),
+                ];
+            },
+        ];
+    }
+
+    /** A map of outsider-written keys → counts, the keys cleaned. */
+    private static function untrustedKeys(array $m, int $max): array
+    {
+        $o = [];
+        foreach ($m as $k => $n) $o[(string)Mcp::untrusted((string)$k, $max)] = (int)$n;
+        return $o;
     }
 
     private static function getAiLog(): array

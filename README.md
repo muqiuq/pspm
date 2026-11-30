@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.5.1" src="https://img.shields.io/badge/version-0.5.1-2b6cb0">
+  <img alt="Version 0.6.0" src="https://img.shields.io/badge/version-0.6.0-2b6cb0">
   <img alt="Debian 13" src="https://img.shields.io/badge/Debian-13-a81d33">
   <img alt="nginx 1.26 with Lua" src="https://img.shields.io/badge/nginx-1.26_%2B_Lua-009639">
   <img alt="PHP 8.4" src="https://img.shields.io/badge/PHP-8.4-777bb4">
@@ -101,7 +101,10 @@ opens access, tests the new configuration, switches to it atomically and rolls b
 - **Browser challenge:** a proof of work in the visitor's browser before a public page, which keeps out clients that
   do not run JavaScript (scanners, scrapers, scripts):
   - issued and checked in nginx, without PHP or the database; the pass is a cookie bound to the site and the address;
-  - passing grants no trust, so blocks, honeypots and the AI scan still apply.
+  - passing grants no trust, so blocks, honeypots and the AI scan still apply;
+  - the **challenge lock**: an address that hit a honeypot while its browser was following another page, or that
+    the AI marked *watch*, gets the challenge on every site until it solves it; a person loses seconds, a script
+    its access, and nobody can get a stranger blocked by embedding a honeypot path in a page.
 - **Certificates:**
   - Let's Encrypt, renewed by itself;
   - an IP certificate for reaching the UI by address;
@@ -111,8 +114,10 @@ opens access, tests the new configuration, switches to it atomically and rolls b
   - `block.lua` refuses blocked addresses in nginx, and `pspm-agent` loads the same lists into ipset and
     iptables, for every port;
   - honeypots learn exploit paths and block at the first request;
-  - external blocklists, login bans, blocks that escalate from 1 to 7 to 30 days, and a trust registry of
-    addresses that are never blocked.
+  - external blocklists, login bans, blocks that escalate from 1 to 7 to 90 days (the firewall for half of each, nginx for all of it, so an address that keeps attacking is seen), and a trust registry of
+    addresses that are never blocked;
+  - an Addresses tab with the figures (blocks by phase and per day, re-offence, repeat offenders, removals) and the record of any address;
+    `bin/ai-replay.php` replays stored AI requests against any model and scores them.
 - **AI-assisted security scan** with any OpenAI-compatible API (e.g. OpenRouter):
   - verdicts on suspicious addresses every 4 minutes, and a verifier model for automatic blocks;
   - behaviour analysis (brute force, enumeration, scraping, leaked links) with reaction deadlines;
@@ -218,6 +223,8 @@ docker build -t pspm-test:trixie tests/docker
 docker run --rm -v "$PWD:/src:ro" pspm-test:trixie php /src/tests/unit/run.php
 docker run --rm -v "$PWD:/src:ro" pspm-test:trixie bash /src/tests/nginx-check.sh
 bash tests/run-smoke.sh
+bash tests/box-run.sh e2e            # install.sh end to end in the systemd box, then tests/box-e2e.sh
+bash tests/box-run.sh upgrade HEAD   # install HEAD, seed, update to the working tree, tests/box-upgrade.sh
 bash tests/screenshots.sh .tmp/screens /settings /certificates
 bash tests/challenge-browser.sh
 ```
@@ -227,7 +234,8 @@ bash tests/challenge-browser.sh
 | `tests/unit/run.php` | validation, rendering, the `install.sh` review |
 | `tests/nginx-check.sh` | the rendered configuration through `nginx -t`, then a running nginx in front of an echo backend |
 | `tests/run-smoke.sh` | the UI, PKI, security, export and import, against PostgreSQL 18 and Mailpit |
-| `tests/box-e2e.sh` | `install.sh` end to end in a Debian 13 box with systemd, nested Docker, real oauth2-proxy and Redis (`tests/docker/systemd`) |
+| `tests/box-run.sh e2e` | `install.sh` end to end in a Debian 13 box with systemd, nested Docker, real oauth2-proxy and Redis (`tests/docker/systemd`), then `tests/box-e2e.sh`: sites, certificates, sign-in, the challenge, the firewall and its block phases, the Addresses tab |
+| `tests/box-run.sh upgrade REF` | the upgrade from REF to the working tree in that box: seed with the old app, `install.sh update`, then `tests/box-upgrade.sh` checks that nothing an existing box had is lost |
 | `tests/screenshots.sh` | light and dark screenshots with Playwright; `FULL_PAGE=0` for the first screen only |
 | `tests/challenge-browser.sh` | the browser challenge in Chromium (Playwright) over HTTPS and plain HTTP; the worker against the shared vectors (`tests/challenge-vectors.js`) |
 

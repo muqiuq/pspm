@@ -46,11 +46,8 @@ if (is_post()) {
             Audit::log('ca.trust', "ca:$id", ['trusted' => (bool)DB::val('SELECT trusted FROM cas WHERE id = ?', [$id])]);
             flash('Changed. It takes effect with the next apply.');
         } elseif ($a === 'delete_ca' && ($id = Validate::uuid(post('id')))) {
-            $n = DB::val('SELECT name FROM cas WHERE id = ?', [$id]);
-            DB::q('DELETE FROM cas WHERE id = ?', [$id]);
-            Audit::log('ca.delete', "ca:$n");
-            State::publish('certs');
-            flash("CA $n deleted with its certificates. nginx stops trusting it with the next apply.");
+            $n = PKI::deleteCA($id) ?? throw new InvalidArgumentException('Unknown CA.');
+            flash("CA $n deleted. nginx stops trusting it with the next apply; until then every certificate it signed is refused, and its revocations stay in force.");
         } elseif ($a === 'export_key' && ($id = Validate::uuid(post('id')))) {
             if ($e = PKI::passphraseProblem((string)post('export_pass'))) throw new InvalidArgumentException('Export password: ' . $e);
             $pem = PKI::exportKey($id, (string)post('passphrase'), (string)post('export_pass'), (int)$u['id']);
@@ -84,7 +81,7 @@ if (is_post()) {
     if (!$issued && !$errors) redirect('/certificates');
 }
 
-$cas = DB::all('SELECT c.*, (SELECT count(*) FROM client_certs x WHERE x.ca_id = c.id AND x.revoked_at IS NULL AND x.not_after > now()) AS active FROM cas c ORDER BY name');
+$cas = DB::all('SELECT c.*, (SELECT count(*) FROM client_certs x WHERE x.ca_id = c.id AND x.revoked_at IS NULL AND x.not_after > now()) AS active FROM cas c WHERE c.deleted_at IS NULL ORDER BY name');
 $certs = DB::all('SELECT x.*, c.name AS ca_name FROM client_certs x JOIN cas c ON c.id = x.ca_id ORDER BY x.issued_at DESC LIMIT 300');
 $sites = Model::sites();
 $siteName = fn(string $id) => $sites[$id]['hosts'][0] ?? '?';

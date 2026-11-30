@@ -61,8 +61,12 @@ final class Renderer
     /** @return array{files: array<string,string>, summary: array, warnings: array, errors: array} */
     public function render(): array
     {
-        $errors = Model::checkDocument($this->doc);
-        if ($errors) return ['files' => [], 'summary' => [], 'warnings' => [], 'errors' => $errors];
+        // The checked document is what gets rendered (docs/security-hardening.md §10.1): a stored
+        // value the validators changed never reaches a file; the differences go to install.sh.
+        [$doc, $errors, $differences] = Model::normalizeDocument($this->doc);
+        if ($errors) return ['files' => [], 'summary' => [], 'warnings' => [], 'errors' => $errors, 'differences' => []];
+        $this->doc = $doc;
+        $this->summary['differences'] = $differences;
         foreach ($this->doc['backends'] as $b) $this->backends[$b['id']] = $b;
         $g = $this->doc['global'];
         // Client-certificate CAs nginx trusts (static configuration, plan §13.1).
@@ -117,7 +121,7 @@ final class Renderer
             'sites' => array_values(array_unique($this->providerHosts[$p['id']] ?? []))], array_values($this->providers));
         $this->summary += ['sites' => $siteSummaries, 'admin' => $admin, 'webports' => array_values(array_unique($this->webports)),
             'pending_certs' => array_values($this->pendingCerts), 'acme_email' => $g['acme_email']];
-        return ['files' => $this->files, 'summary' => $this->summary, 'warnings' => $this->warnings, 'errors' => []];
+        return ['files' => $this->files, 'summary' => $this->summary, 'warnings' => $this->warnings, 'errors' => [], 'differences' => $differences];
     }
 
     // ---------------------------------------------------------------- top level
@@ -241,7 +245,7 @@ final class Renderer
         $o .= "    location = /healthz {\n" . $this->fastcgi('loopback') . "    }\n";
         $o .= "    # Declares the variables Lua sets per request (never executed).\n";
         $o .= "    location = /.pspm/declare {\n        internal;\n        set \$pspm_outcome \"\";\n        set \$pspm_user \"\";\n        set \$pspm_email \"\";\n"
-            . "        set \$pspm_groups \"\";\n        set \$pspm_puser \"\";\n        set \$pspm_token \"\";\n        return 404;\n    }\n";
+            . "        set \$pspm_groups \"\";\n        set \$pspm_puser \"\";\n        set \$pspm_token \"\";\n        set \$pspm_notraps \"\";\n        return 404;\n    }\n";
         $o .= "    location / {\n        return 404;\n    }\n}\n";
         return [$o, $admin];
     }
@@ -332,6 +336,8 @@ final class Renderer
         // Port 80
         $acmeProxied = (bool)array_filter($s['routes'], fn($r) => $r['action'] === 'acme_proxy');
         $o .= "server {\n    listen 80;\n" . ($v6 ? "    listen [::]:80;\n" : '') . "    server_name $names;\n$siteVars";
+        // a port-80 server that only redirects or answers ACME checks no traps (docs/security-hardening.md §1.4)
+        if ($s['tls']['mode'] !== 'none' && $s['port80'] !== 'serve') $o .= "    set \$pspm_notraps 1;\n";
         $o .= "    rewrite_by_lua_file lua/block.lua;\n    access_by_lua_file lua/gate.lua;\n";
         if (!$acmeProxied) $o .= $this->acmeLocation();
         $o .= $this->signinAuthLocation($s);
@@ -393,7 +399,6 @@ final class Renderer
         $taken = [];
         foreach ($s['routes'] as $r) if ($on($r)) foreach ($r['paths'] as $p) $taken[$p] = true;
         $o = '';
-        $challenge = false;   // a route served here can answer with the browser challenge
         foreach ($s['routes'] as $r) {
             if (!$on($r)) continue;
             $strip = !empty($r['strip_prefix']) && $r['match'] === 'prefix' && $r['action'] === 'proxy';   // older revisions have no value
@@ -401,8 +406,6 @@ final class Renderer
                 if ($onlyExplicit && $path === '/' && $r['match'] === 'prefix') continue;   // "/" is already the redirect/503
                 $loc = $r['match'] === 'exact' ? "= $path" : ($path === '/' ? '/' : "^~ $path");
                 $cut = $strip && $path !== '/' && str_ends_with($path, '/') ? $path : null;
-                // status and redirect answer with "return", before the gate; acme_proxy is public
-                $challenge = $challenge || ($r['action'] === 'proxy' && in_array('challenge', self::routeConditions($s, $r), true));
                 $o .= "    location $loc {\n" . $this->routeBody($s, $g, $r, $listener, $cut) . "    }\n";
                 if ($cut !== null && !isset($taken[$base = rtrim($cut, '/')])) {
                     // With the access of the route, and answered in the content phase: "return" would answer in
@@ -414,9 +417,10 @@ final class Renderer
                 }
             }
         }
-        // the page's script, worker and style, and the verification, on every listener that can challenge;
-        // without them the page's own files would be challenged
-        return $challenge ? $this->challengeLocation() . $o : $o;
+        // The page's script, worker and style, and the verification, on every listener: a route with the
+        // condition challenge needs them, and so does the challenge lock, which can answer on any site
+        // (docs/security-hardening.md §1.3). Without them the page's own files would be challenged.
+        return $this->challengeLocation() . $o;
     }
 
     /** The conditions a route is checked against: its own, or else the site's. */

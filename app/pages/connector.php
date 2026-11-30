@@ -281,7 +281,7 @@ if ($tab === 'tools') {
         'token' => ['id' => '', 'label' => '', 'prefix' => '', 'scope' => $admin ? 'write' : 'read', 'expires_at' => '', 'write_count' => 0],
         'actor' => $u['username'] . ' (MCP)', 'clientName' => null, 'clientVersion' => null, 'protocol' => Mcp::MODERN];
     $ctx = new McpContext(...$ctxArgs);
-    // tools whose answer is mostly outsider-written text (get_security, get_ai_log): a read-and-write token does not get them
+    // tools whose answer is mostly outsider-written text (get_security, get_address, get_ai_log): a read-and-write token does not get them
     $outsider = array_map('strval', array_keys(array_filter($tools, fn($t) => (bool)($t['outsider'] ?? false))));
     sort($outsider);
     $withheld = fn(array $t) => McpTools::withheld($t, $ctx);

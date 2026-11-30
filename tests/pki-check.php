@@ -41,6 +41,28 @@ for ($i = 0; $i < 6; $i++) { try { PKI::issue($caId, 'nope nope nope nope', 'x@e
 try { PKI::issue($caId, $pass, 'x@example.test', 7, '', [], true, $uid); check(false, 'cool-down'); }
 catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'Too many'), 'cool-down after 5 wrong passphrases'); }
 DB::q('DELETE FROM pki_failures');
+// a deleted CA keeps its revocations until no release nginx may run lists it (docs/security-hardening.md §10.3)
+check(PKI::deleteCA($caId) === 'Test Clients', 'deleteCA returns the name');
+$row = DB::one('SELECT * FROM cas WHERE id = ?', [$caId]);
+check($row && $row['deleted_at'] && !$row['trusted'] && str_starts_with($row['name'], 'Test Clients (deleted '), 'a deleted CA stays as a row: untrusted, renamed, marked deleted');
+check((int)DB::val('SELECT count(*) FROM client_certs WHERE ca_id = ?', [$caId]) > 0, 'its certificate records stay');
+[$lines, $meta] = State::build('certs');
+check(str_contains(implode('', $lines), "\trevoked"), 'the revocation is still in the certs snapshot');
+check(($meta['refused_issuers'] ?? '') === 'Test Clients' && ($meta['managed'] ?? '') === '', 'the deleted CA is a refused issuer and no longer managed');
+check(PKI::trustedForRevision() === [], 'the revision no longer carries it');
+check(!DB::val('SELECT 1 FROM cas WHERE name = ?', ['Test Clients']), 'the name is free again');
+try { PKI::issue($caId, $pass, 'late@example.test', 7, '', [], true, $uid); check(false, 'issue with a deleted CA'); }
+catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'Unknown CA'), 'a deleted CA cannot issue'); }
+check(PKI::deleteCA($caId) === null, 'deleting it again does nothing');
+// the same CA imported again comes back as the row it was, with its records
+check(PKI::importCA('Test Clients', $ca['cert_pem'], null, null, null) === $caId, 'importing the same CA again restores the row');
+$row = DB::one('SELECT * FROM cas WHERE id = ?', [$caId]);
+check($row['deleted_at'] === null && $row['trusted'] && $row['name'] === 'Test Clients' && $row['key_wrapped'] !== null, 'restored: trusted, its name back, its key kept');
+check((int)DB::val('SELECT count(*) FROM client_certs WHERE ca_id = ? AND revoked_at IS NOT NULL', [$caId]) === 1, 'its revocation came back with it');
+$meta = State::build('certs')[1];
+check(($meta['refused_issuers'] ?? '') === '' && ($meta['managed'] ?? '') === 'Test Clients', 'it is no longer refused, and managed again');
+try { PKI::importCA('Test Clients 2', $ca['cert_pem'], null, null, null); check(false, 'double import'); }
+catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'imported already'), 'a CA that exists cannot be imported twice'); }
 // the CA bundle renders and nginx accepts it
 $doc = Model::document();
 check(count($doc['cas']) === 1 && Model::checkDocument($doc) === [], 'the document carries the trusted CA and validates');

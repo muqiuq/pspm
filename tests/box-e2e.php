@@ -118,9 +118,27 @@ if ($step === 'setup') {
     // (allow-web set) and an escalated firewall block (block set)
     DB::q("INSERT INTO trusted_ips (ip, kind, source, last_seen, expires_at) VALUES ('203.0.113.7/32', 'authorised', 'e2e', now(), now() + interval '30 days')
            ON CONFLICT (ip) DO UPDATE SET expires_at = excluded.expires_at");
-    Blocks::add('192.0.2.77', 'manual', 'e2e: 30-day block', 30 * 86400, true, 'box-e2e');
+    Blocks::add('192.0.2.77', 'manual', 'e2e: 30-day block', 30 * 86400, true, 'box-e2e', 1.0);   // the firewall for the whole block
     State::publish('trusted', 'blocked');
     echo "30-day entries published\n";
+} elseif ($step === 'phase') {
+    // a block whose firewall phase is 10 seconds of a day (docs/security-hardening.md §11.1): the firewall drops
+    // for the phase, nginx refuses for the whole day; prints the phase as published
+    Blocks::add('192.0.2.88', 'ai', 'e2e: firewall phase', 86400, true, 'system', 10 / 86400);
+    State::publish('blocked');
+    echo DB::val("SELECT extract(epoch FROM firewall_until - now())::int FROM blocks WHERE ip = '192.0.2.88/32'"), "\n";
+} elseif ($step === 'session') {
+    // a signed-in UI session of the first admin, for page checks over HTTPS; prints the cookie value
+    $uid = (int)DB::val("SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1");
+    DB::q('UPDATE users SET must_change_password = false, totp_confirmed = true WHERE id = ?', [$uid]);
+    $token = Crypto::token(32);
+    DB::q("INSERT INTO sessions (id_hash, user_id, stage, csrf, ip, user_agent) VALUES (?, ?, 'full', ?, '127.0.0.1', 'box-e2e')", [hash('sha256', $token), $uid, Crypto::token(24)]);
+    echo "$token\n";
+} elseif ($step === 'addresses') {
+    // the address statistics (docs/security-hardening.md §11.3) as data: the figures and the record of the phase block
+    $f = Addresses::figures(30); $r = Addresses::record('192.0.2.88/32');
+    echo json_enc(['blocked_now' => $f['blocked_now'], 'record_blocks' => count($r['blocks']), 'record_history' => count($r['history']),
+        'firewall_until' => $r['blocks'][0]['firewall_until'] ?? null, 'step' => $r['history'][0]['step'] ?? null, 'precision_sources' => array_keys($f['precision']['sources'])]), "\n";
 } elseif ($step === 'blocklist') {
     $id = Crypto::uuid();
     DB::q("INSERT INTO blocklists (id, name, url, format, mode, enabled, last_ok_at) VALUES (?, 'e2e', 'https://example.test/list', 'plain', 'block', true, now())", [$id]);

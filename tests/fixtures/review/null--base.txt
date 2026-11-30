@@ -15,7 +15,6 @@ Changes:
 OPENS: new site app.example.test, reachable by: lan, cleared, cert, or Microsoft sign-in (Example staff: groups aaaa1111-2222-3333-4444-555566667777; e-mails ops@example.test)
 OPENS: site app.example.test: route /public/ /assets/ is public
 OPENS: new site shop.example.test, reachable by: public
-OPENS: site shop.example.test: route /members/ accepts Microsoft sign-in as an alternative
 OPENS: new site printer.example.test, reachable by: lan, cleared
 OPENS: new site intranet.example.test, reachable by: cert, and only after Microsoft sign-in (Example staff: e-mail domains example.test)
 OPENS: site intranet.example.test: route /signin-oidc /signout-callback-oidc without the required sign-in
@@ -23,3 +22,6 @@ OPENS: new site team.example.test, reachable by: lan, or Microsoft sign-in (Exam
 OPENS: nginx trusts a new CA for client certificates: Staff CA (SHA-256 ab12ab12ab12ab12…)
 OPENS: new sign-in provider Example staff: tenant 11111111-2222-3333-4444-555555555555, client 66666666-7777-8888-9999-000000000000
 OPENS: admin host name: proxy.example.test
+ALSO: Site app.example.test: route /old/ redirects to https://www.example.test/new/, which is not a site of this proxy
+ALSO: Site shop.example.test sends the header X-Env: prod to the backend
+ALSO: Site shop.example.test sends Host: shop.internal.test to the backend

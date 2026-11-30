@@ -35,8 +35,8 @@ const PUBLIC_COLUMNS = [
     // url without credentials and query (Redact::url), also in last_status
     'blocklists'          => ['id', 'name', 'url', 'format', 'field', 'refresh_hours', 'mode', 'enabled', 'etag', 'last_modified', 'last_fetch_at', 'last_ok_at', 'last_status',
                               'held', 'created_at', 'updated_at'],
-    'blocks'              => ['ip', 'source', 'reason', 'firewall', 'expires_at', 'created_by', 'created_at'],
-    'cas'                 => ['id', 'name', 'cert_pem', 'fingerprint_sha256', 'subject_cn', 'not_after', 'trusted', 'created_by', 'created_at', 'updated_at'],
+    'blocks'              => ['ip', 'source', 'reason', 'firewall', 'expires_at', 'created_by', 'created_at', 'firewall_until', 'nginx_hits', 'nginx_attack_hits', 'nginx_last_at'],
+    'cas'                 => ['id', 'name', 'cert_pem', 'fingerprint_sha256', 'subject_cn', 'not_after', 'trusted', 'created_by', 'created_at', 'updated_at', 'deleted_at'],
     'cleared_ips'         => ['site_id', 'ip', 'link_id', 'expires_at', 'created_at', 'scope'],
     'client_certs'        => ['id', 'ca_id', 'serial', 'subject_cn', 'label', 'fingerprint_sha1', 'fingerprint_sha256', 'scope', 'cert_pem', 'not_before', 'not_after', 'issued_by',
                               'issued_at', 'revoked_at', 'revoked_by', 'revoke_reason'],
@@ -60,10 +60,11 @@ const PUBLIC_COLUMNS = [
     'site_hosts'          => ['host', 'site_id'],
     'sites'               => ['id', 'name', 'config', 'updated_at', 'updated_by'],
     'snapshot_serials'    => ['name', 'serial'],
+    'trap_shadow_hits'    => ['trap_id', 'ip', 'day', 'hits'],
     'trap_votes'          => ['trap_id', 'window_start'],
     'traps'               => ['id', 'host', 'kind', 'path', 'state', 'track', 'pinned', 'votes', 'attackers', 'hits', 'last_hit_at', 'shadow_since', 'note', 'created_by',
-                              'created_at', 'updated_at', 'score', 'rank', 'eligible_at'],
-    'trusted_ips'         => ['ip', 'kind', 'source', 'note', 'last_seen', 'expires_at', 'created_at'],
+                              'created_at', 'updated_at', 'score', 'rank', 'eligible_at', 'vetoes'],
+    'trusted_ips'         => ['ip', 'kind', 'source', 'note', 'last_seen', 'expires_at', 'created_at', 'scopes'],
     'users'               => ['id', 'username', 'role', 'must_change_password', 'totp_confirmed', 'totp_last_step', 'email', 'notify', 'disabled', 'failed_logins',
                               'last_failed_at', 'last_login_at', 'last_login_ip', 'created_at', 'updated_at'],
 ];
@@ -271,7 +272,8 @@ $variants = [
     'get_revision' => [[], ['revision' => 1]], 'get_live_file' => [[], ['path' => 'conf/sites/mcpr.example.test.conf']],
     'list_sites' => [[]], 'get_site' => $firstSite ? [['site' => $firstSite['id']]] : [], 'list_backends' => [[]],
     'get_backend' => $backendRow ? [['backend' => $backendRow['name']]] : [], 'list_access' => [[]], 'list_certificates' => [[], ['kind' => 'client', 'state' => 'valid']],
-    'get_security' => [[], ['kind' => 'blocklists'], ['kind' => 'findings']], 'get_ai_log' => [[], ['errors_only' => true]],
+    'get_security' => [[], ['kind' => 'blocklists'], ['kind' => 'findings']], 'get_address' => [['address' => '203.0.113.201'], ['address' => '203.0.113.0/24']],
+    'get_ai_log' => [[], ['errors_only' => true]],
     'get_activity' => [[], ['action' => 'mcp.*'], ['action' => 'mcpr.outsider']], 'list_applies' => [[]], 'get_apply_log' => [['apply' => $applyFile], ['apply' => $applyOut]],
     'get_settings' => [[]], 'list_signin_providers' => [[]], 'list_users' => [[]], 'list_backups' => [[]], 'read_help' => [[]],
 ];
@@ -307,9 +309,9 @@ $wt = McpTokens::create($writerId, 'read check write', 'write');
 $tokW = $wt['token'];
 [$st, $j, $raw] = rpc($tokW, 'tools/list');
 $listedW = array_column($j['result']['tools'] ?? [], 'name');
-check($st === 200 && $listedW === array_keys(array_filter(McpTools::all(), fn($t) => !$t['outsider'])) && !array_intersect(['get_security', 'get_ai_log'], $listedW),
-    'tools/list for a write token: every tool but get_security and get_ai_log');
-$sentence = 'A token that can write does not read outsider-written data (get_security, get_ai_log). Use a read token for that.';
+check($st === 200 && $listedW === array_keys(array_filter(McpTools::all(), fn($t) => !$t['outsider'])) && !array_intersect(['get_security', 'get_address', 'get_ai_log'], $listedW),
+    'tools/list for a write token: every tool but get_security, get_address and get_ai_log');
+$sentence = 'A token that can write does not read outsider-written data (get_security, get_address, get_ai_log). Use a read token for that.';
 $seen = $failedW = $bodiesW = [];
 $n1 = (int)DB::val('SELECT coalesce(max(id), 0) FROM mcp_calls');
 foreach ($readTools as $name => $tool) {
@@ -322,10 +324,10 @@ foreach ($readTools as $name => $tool) {
         else $answers['writer'][$name][] = $ans;
     }
 }
-check($failedW === [], 'a write token: get_security and get_ai_log refused with the sentence, every other read tool answers' . ($failedW ? ":\n  " . implode("\n  ", array_slice($failedW, 0, 10)) : ''));
+check($failedW === [], 'a write token: get_security, get_address and get_ai_log refused with the sentence, every other read tool answers' . ($failedW ? ":\n  " . implode("\n  ", array_slice($failedW, 0, 10)) : ''));
 check($seen === [], 'a write token: the planted outsider markers appear in no answer at all (' . count($bodiesW) . ' answers)' . ($seen ? ': in ' . implode(', ', array_slice($seen, 0, 5)) : ''));
 check(!array_filter($canaries, fn($c) => str_contains(implode("\n", $bodiesW), $c)), 'a write token: no canary either');
-check(!DB::val("SELECT count(*) FROM mcp_calls WHERE id > ? AND tool IN ('get_security', 'get_ai_log') AND result <> 'denied'", [$n1]), 'a write token: its calls of get_security and get_ai_log are recorded as denied');
+check(!DB::val("SELECT count(*) FROM mcp_calls WHERE id > ? AND tool IN ('get_security', 'get_address', 'get_ai_log') AND result <> 'denied'", [$n1]), 'a write token: its calls of get_security, get_address and get_ai_log are recorded as denied');
 $e = $answers['writer']['get_activity'][2]['entries'][0] ?? [];
 check(($e['action'] ?? '') === 'mcpr.outsider' && $e['details'] === ['source' => 'trap', 'untrusted_removed' => true],
     'a write token: get_activity without the untrusted part of the details, untrusted_removed: true in its place');
@@ -367,6 +369,16 @@ check($v && str_contains($v['untrusted']['evidence'], $marker) && $v['verdict'] 
 $f = array_values(array_filter($answers['viewer']['get_security'][2]['findings']['items'], fn($x) => str_contains((string)$x['untrusted']['evidence'], $marker)))[0] ?? null;
 check($f && str_contains($f['untrusted']['assessment'], $marker) && $f['actor_text'] === 'address 203.0.113.201', 'get_security: a finding\'s evidence and assessment under untrusted');
 check(!preg_match('/[\x00-\x1f\x7f]/', $blk['untrusted']['reason']) && str_contains($blk['untrusted']['reason'], 'second line'), 'untrusted text carries no control characters');
+// get_address (docs/security-hardening.md §11.3): the record of one address, outsider text under untrusted; a network gives the records of its addresses
+$ad = $answers['viewer']['get_address'][0] ?? [];
+check(($ad['cidr'] ?? '') === '203.0.113.201/32' && str_contains($ad['blocks'][0]['untrusted']['reason'] ?? '', $marker) && !isset($ad['blocks'][0]['reason'])
+    && ($ad['history'][0]['step'] ?? 0) === 1 && str_contains($ad['history'][0]['untrusted']['reason'] ?? '', $marker) && str_contains($ad['verdicts'][0]['untrusted']['reason'] ?? '', $marker)
+    && isset($ad['activity']['totals'], $ad['login_failures']['count']) && array_key_exists('firewall_until', $ad['blocks'][0]),
+    'get_address: the block, its history step and the verdict, every outsider text under untrusted');
+$an = $answers['viewer']['get_address'][1] ?? [];
+check(($an['cidr'] ?? '') === '203.0.113.0/24' && ($an['is_network'] ?? false) === true && count($an['blocks'] ?? []) >= 1, 'get_address: a network lists the blocks of its addresses');
+[$err, $ans] = $call($tok['viewer'], 'get_address', ['address' => 'not-an-address']);
+check($err && str_contains((string)$ans, 'Not an address or network'), 'get_address: a bad address is refused with a sentence');
 
 // ---- get_ai_log: masked key fragments, a page that fits
 [$err, $log] = $call($tok['viewer'], 'get_ai_log', ['role' => 'main', 'limit' => 500]);

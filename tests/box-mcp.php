@@ -21,7 +21,7 @@ const ADMIN_USER = 'box-mcp-admin';
 const VIEWER_USER = 'box-mcp-viewer';
 const LEGACY = '2025-11-25';
 const OUTSIDER = ['get_ai_log', 'get_security'];   // their answers are mostly outsider-written text: not for a write token
-const WITHHELD = 'A token that can write does not read outsider-written data (get_security, get_ai_log). Use a read token for that.';
+const WITHHELD = 'A token that can write does not read outsider-written data (get_security, get_address, get_ai_log). Use a read token for that.';
 
 $step = $argv[1] ?? '';
 $lan = $argv[2] ?? '';

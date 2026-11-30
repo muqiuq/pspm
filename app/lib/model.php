@@ -266,71 +266,184 @@ final class Model
     }
 
     /**
-     * Validate a whole document: every object again, plus the cross-object rules. Used at
-     * commit, and by the renderer on what it receives. Returns a list of messages.
+     * Fields that decide who gets in (docs/security-hardening.md §10.1): a stored value that
+     * differs from its checked form in one of them refuses a commit, an import and an apply.
+     * Prefixes of dotted paths per object kind; '*' is every field.
      */
+    public const ACCESS_FIELDS = [
+        'global' => ['admin_host', 'admin_access', 'lan_ranges'],
+        'site' => ['hosts', 'enabled', 'access', 'routes', 'client_certs', 'listeners', 'port80'],
+        'backend' => [],
+        'provider' => ['signin_host', 'tenant_id', 'client_id', 'port', 'cookie_domain', 'email_domains', 'groups_claim', 'email_claim'],
+        'ca' => ['*'],
+    ];
+
+    /** Validate a whole document: the messages of normalizeDocument(). */
     public static function checkDocument(array $doc): array
     {
+        return self::normalizeDocument($doc)[1];
+    }
+
+    /**
+     * Validate a whole document and return its checked form (plan §7.6, docs/security-hardening.md
+     * §10.1): every object as the validators return it, with its id kept; the errors (every
+     * object again, plus the cross-object rules); and the differences, i.e. the keys present in
+     * the stored document whose value the validators changed. A key that is absent takes its
+     * default silently (older revisions lack newer fields). The renderer renders the checked
+     * form, so no stored value reaches a file unchecked, whatever the database holds. Used at
+     * commit, by the renderer, and by the import.
+     * @return array{0: array, 1: list<string>, 2: list<array{object: string, kind: string, field: string, stored: mixed, checked: mixed, access: bool}>}
+     */
+    public static function normalizeDocument(array $doc): array
+    {
         $errors = [];
-        if (($doc['format'] ?? null) !== 1) return ['Unknown document format.'];
-        [, $ge] = Validate::global((array)($doc['global'] ?? []));
+        $diffs = [];
+        if (($doc['format'] ?? null) !== 1) return [$doc, ['Unknown document format.'], []];
+        $note = function (string $kind, string $object, array $stored, array $checked) use (&$diffs): void {
+            foreach (self::storedDifferences($stored, $checked) as $d) {
+                $diffs[] = ['object' => $object, 'kind' => $kind] + $d + ['access' => self::accessField($kind, $d['field'])];
+            }
+        };
+        $out = ['format' => 1];
+        [$g, $ge] = Validate::global((array)($doc['global'] ?? []));
         foreach ($ge as $k => $v) $errors[] = "Settings → $k: $v";
+        $note('global', 'settings', (array)($doc['global'] ?? []), $g);
+        $out['global'] = $g;
         $backendIds = [];
+        $out['backends'] = [];
         foreach ((array)($doc['backends'] ?? []) as $b) {
-            if (!Validate::uuid($b['id'] ?? null)) { $errors[] = 'A backend has no valid id.'; continue; }
-            [, $be] = Validate::backend($b);
-            foreach ($be as $k => $v) $errors[] = "Backend {$b['name']} → $k: $v";
+            if (!is_array($b) || !Validate::uuid($b['id'] ?? null)) { $errors[] = 'A backend has no valid id.'; continue; }
+            [$nb, $be] = Validate::backend($b);
+            foreach ($be as $k => $v) $errors[] = "Backend {$nb['name']} → $k: $v";
+            $nb = ['id' => $b['id']] + $nb;
+            $note('backend', "backend {$nb['name']}", $b, $nb);
             $backendIds[] = $b['id'];
+            $out['backends'][] = $nb;
         }
+        $out['cas'] = [];
         foreach ((array)($doc['cas'] ?? []) as $ca) {
-            $info = is_string($ca['cert_pem'] ?? null) ? PKI::info($ca['cert_pem']) : null;
-            if (!Validate::uuid($ca['id'] ?? null) || !$info) { $errors[] = 'A trusted CA is not a valid certificate.'; continue; }
-            if (!$info['is_ca'] || !$info['self_signed']) $errors[] = "CA {$ca['name']} is not a self-signed CA certificate.";
-            if (PKI::fingerprint($ca['cert_pem']) !== ($ca['fingerprint_sha256'] ?? '')) $errors[] = "CA {$ca['name']}: the fingerprint does not match.";
+            $pem = is_array($ca) && is_string($ca['cert_pem'] ?? null) ? $ca['cert_pem'] : '';
+            $info = $pem !== '' ? PKI::info($pem) : null;
+            if (!is_array($ca) || !Validate::uuid($ca['id'] ?? null) || !$info) { $errors[] = 'A trusted CA is not a valid certificate.'; continue; }
+            $name = trim((string)($ca['name'] ?? ''));
+            // one certificate per CA: nginx would trust every certificate in the file, the checks look at the first
+            if (preg_match_all('/-----BEGIN CERTIFICATE-----/', $pem) !== 1) { $errors[] = "CA $name: exactly one certificate per CA."; continue; }
+            if (!$info['is_ca'] || !$info['self_signed']) $errors[] = "CA $name is not a self-signed CA certificate.";
+            $canon = PKI::canonicalPem($pem) ?? $pem;
+            $nca = ['id' => $ca['id'], 'name' => $name, 'cert_pem' => $canon, 'fingerprint_sha256' => PKI::fingerprint($canon)];
+            if ($nca['fingerprint_sha256'] !== ($ca['fingerprint_sha256'] ?? '')) $errors[] = "CA $name: the fingerprint does not match.";
+            $note('ca', "CA $name", $ca, $nca);
+            $out['cas'][] = $nca;
         }
         $providers = [];
         $hostSeen = [];
+        $out['providers'] = [];
         foreach ((array)($doc['providers'] ?? []) as $p) {
-            [, $pe] = Signin::validate($p);
-            foreach ($pe as $k => $v) $errors[] = 'Sign-in provider ' . ($p['name'] ?? '?') . " → $k: $v";
-            if (!Validate::uuid($p['id'] ?? null) || empty($p['port'])) $errors[] = 'A sign-in provider has no valid id or port.';
-            else $providers[$p['id']] = $p;
+            if (!is_array($p)) { $errors[] = 'A sign-in provider has no valid id or port.'; continue; }
+            [$np, $pe] = Signin::validate($p);
+            foreach ($pe as $k => $v) $errors[] = "Sign-in provider {$np['name']} → $k: $v";
+            if (!Validate::uuid($p['id'] ?? null) || $np['port'] < 1) { $errors[] = 'A sign-in provider has no valid id or port.'; continue; }
+            $np = ['id' => $p['id']] + $np;
+            $note('provider', "sign-in provider {$np['name']}", $p, $np);
+            $providers[$np['id']] = $np;
             // the admin host name may equal one sign-in host (rendered as one server); two providers may not share one
-            if (isset($hostSeen[$p['signin_host'] ?? ''])) $errors[] = "Sign-in host {$p['signin_host']} is used by two providers.";
-            $hostSeen[$p['signin_host'] ?? ''] = true;
+            if (isset($hostSeen[$np['signin_host']])) $errors[] = "Sign-in host {$np['signin_host']} is used by two providers.";
+            $hostSeen[$np['signin_host']] = true;
+            $out['providers'][] = $np;
         }
         $hostSeen = array_filter($hostSeen, fn($k) => $k !== '', ARRAY_FILTER_USE_KEY);
         $portTls = [];
-        $admin = $doc['global']['admin_host'] ?? '';
+        $admin = $g['admin_host'];
+        $out['sites'] = [];
         foreach ((array)($doc['sites'] ?? []) as $s) {
-            $name = $s['hosts'][0] ?? '?';
-            if (!Validate::uuid($s['id'] ?? null)) { $errors[] = "Site $name has no valid id."; continue; }
-            [, $se] = Validate::site($s, $backendIds);
+            if (!is_array($s) || !Validate::uuid($s['id'] ?? null)) { $errors[] = 'Site ' . (is_array($s) ? ($s['hosts'][0] ?? '?') : '?') . ' has no valid id.'; continue; }
+            [$ns, $se] = Validate::site($s, $backendIds);
+            $name = $ns['hosts'][0] ?? ($s['hosts'][0] ?? '?');
             foreach ($se as $k => $v) $errors[] = "Site $name → $k: $v";
-            $si = $s['access']['signin'] ?? ['mode' => 'none'];
-            $usesSignin = ($si['mode'] ?? 'none') !== 'none';
-            foreach ((array)($s['routes'] ?? []) as $r) $usesSignin = $usesSignin || ($r['overrides']['access']['signin'] ?? 'none') !== 'none';
+            $ns = ['id' => $s['id']] + $ns;
+            $note('site', "site $name", $s, $ns);
+            $si = $ns['access']['signin'];
+            $usesSignin = $si['mode'] !== 'none';
+            foreach ($ns['routes'] as $r) $usesSignin = $usesSignin || ($r['overrides']['access']['signin'] ?? 'none') !== 'none';
             if ($usesSignin) {
-                $p = $providers[$si['provider'] ?? ''] ?? null;
+                $p = $providers[$si['provider']] ?? null;
                 if (!$p) $errors[] = "Site $name: its sign-in provider does not exist.";
-                else foreach ((array)$s['hosts'] as $h) {
+                else foreach ($ns['hosts'] as $h) {
                     if (!Signin::under($h, $p['cookie_domain'])) $errors[] = "Site $name: $h is outside the cookie domain {$p['cookie_domain']} of provider {$p['name']}.";
                 }
             }
-            foreach ((array)($s['hosts'] ?? []) as $h) {
+            foreach ($ns['hosts'] as $h) {
                 if (isset($hostSeen[$h])) $errors[] = "Host $h is in two sites (or is a sign-in host).";
                 if ($h === $admin) $errors[] = "Host $h is the admin host name.";
                 $hostSeen[$h] = true;
             }
-            if (!empty($s['enabled'])) {
-                foreach ((array)($s['listeners'] ?? []) as $li) {
+            if ($ns['enabled']) {
+                foreach ($ns['listeners'] as $li) {
                     $p = (int)$li['port'];
                     if (isset($portTls[$p]) && $portTls[$p] !== (bool)$li['tls']) $errors[] = "Port $p is used with and without TLS.";
                     $portTls[$p] = (bool)$li['tls'];
                 }
             }
+            $out['sites'][] = $ns;
         }
-        return $errors;
+        return [$out, $errors, $diffs];
+    }
+
+    /** Does a difference in this field of this kind of object decide access (ACCESS_FIELDS)? */
+    public static function accessField(string $kind, string $field): bool
+    {
+        foreach (self::ACCESS_FIELDS[$kind] ?? [] as $prefix) {
+            if ($prefix === '*' || $field === $prefix || str_starts_with($field, "$prefix.")) return true;
+        }
+        return false;
+    }
+
+    /** The differences that decide access, as sentences for the admin (a commit, an import, the Changes page). */
+    public static function differenceProblems(array $diffs): array
+    {
+        $out = [];
+        foreach ($diffs as $d) {
+            if (!empty($d['access'])) $out[] = ucfirst($d['object']) . ": the stored value of {$d['field']} differs from its checked form; open it and save it again.";
+        }
+        return $out;
+    }
+
+    /**
+     * Keys present in $stored whose value differs in $checked, as dotted paths with both values.
+     * Objects are compared key by key, lists of objects element by element when the lengths
+     * agree, lists of values as sets (the validators order some of them, e.g. a route's
+     * listeners, and an order is never a widening), anything else as one value. A key the
+     * validators drop is not rendered and not listed.
+     * @return list<array{field: string, stored: mixed, checked: mixed}>
+     */
+    private static function storedDifferences(array $stored, array $checked, string $path = ''): array
+    {
+        $out = [];
+        $same = function (mixed $a, mixed $b): bool {
+            if (is_array($a) && is_array($b) && array_is_list($a) && array_is_list($b) && !array_filter($a, 'is_array') && !array_filter($b, 'is_array')) {
+                $a = array_map(fn($v) => json_canonical($v, false), $a); $b = array_map(fn($v) => json_canonical($v, false), $b);
+                sort($a); sort($b);
+                return $a === $b;
+            }
+            return json_canonical($a, false) === json_canonical($b, false);
+        };
+        foreach ($stored as $k => $x) {
+            if (!array_key_exists($k, $checked)) continue;
+            $y = $checked[$k];
+            $p = $path === '' ? (string)$k : "$path.$k";
+            if (is_array($x) && is_array($y) && $x && $y && !array_is_list($x) && !array_is_list($y)) {
+                array_push($out, ...self::storedDifferences($x, $y, $p));
+            } elseif (is_array($x) && is_array($y) && $x && array_is_list($x) && array_is_list($y) && count($x) === count($y)
+                && is_array($x[0]) && !array_is_list($x[0])) {
+                foreach ($x as $i => $el) {
+                    if (is_array($el) && is_array($y[$i])) array_push($out, ...self::storedDifferences($el, $y[$i], "$p.$i"));
+                    elseif (!$same($el, $y[$i])) $out[] = ['field' => "$p.$i", 'stored' => $el, 'checked' => $y[$i]];
+                }
+            } elseif (!$same($x, $y)) {
+                $out[] = ['field' => $p, 'stored' => $x, 'checked' => $y];
+            }
+        }
+        return $out;
     }
 
     // ---------------------------------------------------------------- the model's shape

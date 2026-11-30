@@ -210,6 +210,10 @@ final class Export
             }
             // the importing admin stays an admin
             DB::q("UPDATE users SET role = 'admin', disabled = false WHERE username = ?", [$importer]);
+            // The rows went in as given. A stored value that differs from its checked form in a field that
+            // decides access is refused here, not at the apply (docs/security-hardening.md §10.1).
+            $problems = Model::differenceProblems(Model::normalizeDocument(Model::document())[2]);
+            if ($problems) throw new InvalidArgumentException('The file holds configuration that differs from its checked form in fields that decide access. ' . implode(' ', $problems));
         });
         Audit::log('import', null, ['exported_at' => $doc['exported_at'] ?? null, 'counts' => $stats]);
         try { State::publish(); } catch (Throwable) {}

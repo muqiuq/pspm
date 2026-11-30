@@ -7,18 +7,29 @@ local pspm = require "pspm"
 -- a challenge that does not load never lets anyone in by "challenge", and never stops the other conditions
 local pow_ok, pow = pcall(require, "pow")
 if not pow_ok then
-    pow = { passed = function() return false end,
+    pow = { passed = function() return false end, pass_since = function() return false end,
             page = function() return ngx.exit(503) end }
 end
 local var = ngx.var
 
--- Internal redirects (the PSPM error pages) were checked as the original request; running
--- again would overwrite the outcome the security log records.
-if ngx.req.is_internal() then return end
+-- Subrequests (the sign-in check's own) and the error pages were decided as the original
+-- request; running again would overwrite the outcome the security log records. Any other
+-- internal redirect, such as a backend's X-Accel-Redirect, lands in another location, and
+-- that location's policy applies (docs/security-hardening.md §2).
+if ngx.is_subrequest then return end
+if ngx.req.is_internal() and (var.uri or ""):sub(1, 13) == "/.pspm/error/" then return end
+
+-- The decision for the security log. A shadow or paused trap hit that block.lua let through
+-- keeps its outcome, and the decision follows after a comma ("trap-shadow:7,public"), so
+-- the scan job sees both (docs/security-hardening.md §4.2).
+local function decide(v)
+    local cur = var.pspm_outcome
+    if cur and cur:find("^trap%-") then var.pspm_outcome = cur .. "," .. v else var.pspm_outcome = v end
+end
 
 local ip = var.remote_addr
 if var.pspm_private ~= "1" and pspm.banned(ip) then
-    var.pspm_outcome = "banned"
+    decide("banned")
     return ngx.exit(403)
 end
 
@@ -54,12 +65,12 @@ local function signin()
         var.pspm_groups = h["X-Auth-Request-Groups"] or ""
         var.pspm_puser = h["X-Auth-Request-Preferred-Username"] or ""
         var.pspm_token = h["X-Auth-Request-Access-Token"] or ""
-        var.pspm_outcome = "signin"
+        decide("signin")
         strip_signin_cookies()
         return
     end
     if st == 401 then
-        var.pspm_outcome = "signin-needed"
+        decide("signin-needed")
         if wants_html() or var.pspm_signin_nb401 == "0" then
             local back = "https://" .. var.host .. var.request_uri
             return ngx.redirect("https://" .. var.pspm_signin_host .. "/oauth2/start?rd=" .. ngx.escape_uri(back), 302)
@@ -67,16 +78,34 @@ local function signin()
         return ngx.exit(401)
     end
     if st == 403 then
-        var.pspm_outcome = "signin-denied"
+        decide("signin-denied")
         return ngx.exit(403)
     end
     ngx.log(ngx.ERR, "pspm: sign-in check answered ", st, " (oauth2-proxy down?)")
-    var.pspm_outcome = "signin-unavailable"
+    decide("signin-unavailable")
     return ngx.exit(503)
 end
 
 local allow = var.pspm_allow or ""
 local key = pspm.client_key(ip)
+
+-- The challenge lock (docs/security-hardening.md §1.3): a locked address is answered with the
+-- browser challenge on every site until it solves one; a pass issued after the lock lifts it.
+-- Never on the admin UI, the challenge's own files, the ACME path, or addresses the site exempts.
+local uri = var.uri or ""
+if var.pspm_listener ~= "admin" and uri:sub(1, 17) ~= "/.pspm/challenge/" and uri:sub(1, 28) ~= "/.well-known/acme-challenge/" then
+    local since = pspm.locked(key)
+    if since and not pspm.exempt(var.pspm_site, ip, key) then
+        if pow.pass_since(var.pspm_site, key, since) then
+            pspm.unlock(key)
+        else
+            decide("locked")
+            if wants_html() then return pow.page(var.pspm_site, key) end
+            return ngx.exit(403)
+        end
+    end
+end
+
 local met = nil
 local challenge = false   -- complete when nothing is met: the loop then saw every condition
 for cond in allow:gmatch("[^,]+") do
@@ -95,11 +124,11 @@ end
 -- has it (everything else without a pass gets 403), otherwise the site's denial.
 local function refuse()
     if challenge then
-        var.pspm_outcome = "challenge-needed"
+        decide("challenge-needed")
         if wants_html() then return pow.page(var.pspm_site, key) end
         return ngx.exit(403)
     end
-    var.pspm_outcome = "denied"
+    decide("denied")
     return pspm.deny()
 end
 
@@ -109,7 +138,7 @@ if mode == "required" then
     return signin()
 end
 if met then
-    var.pspm_outcome = met
+    decide(met)
     strip_signin_cookies()
     return
 end

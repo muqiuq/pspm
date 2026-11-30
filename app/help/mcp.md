@@ -10,7 +10,7 @@ Tokens, the reference of every tool, this setup with your box's address filled i
 - Create a token on *MCP connector → Tokens*, with your password and a current code. It is shown once.
 - A token is valid for **8 hours** from creation. Nothing extends it: the next day, create a new one.
 - *Read only* reads what your role sees. *Read and write* (admin role only) also writes, at most 25 times. Each write saves to the working copy straight away; nothing goes live before *Ready to apply* on *Changes* and `install.sh`.
-- A *Read and write* token gets no outsider-written data: no `get_security`, no `get_ai_log`, and no request paths, user agents or other text outsiders wrote in any other answer. That text is where injected instructions arrive.
+- A *Read and write* token gets no outsider-written data: no `get_security`, no `get_address`, no `get_ai_log`, and no request paths, user agents or other text outsiders wrote in any other answer. That text is where injected instructions arrive.
 - **Two tokens, two sessions.** Look at blocks, traps and the AI log with a read token, in a session that does not configure. Configure in another session, with a read-and-write token.
 - At most 5 valid tokens per user. *Revoke* ends one at once. Changing your password, an OTP reset or a disabled account revokes them all. Signing out does not.
 - The token goes in the `Authorization` header and never into a file, a repository or an environment variable.
