@@ -1570,7 +1570,7 @@ sections below, it wins.
 - **Scan job:** `pspm-secscan.timer` runs every minute as `pspm`.
   - **Every minute, a fast pass** records trap and unknown-host blocks from the log and
     publishes them, so the firewall follows within a minute.
-  - **Every 5 minutes, a full round:**
+  - **Every 4 minutes, a full round** (`SecScan::ANALYSE_SECS`; 5 minutes until 2026-11-30):
     1. read the new lines since the cursor (survives log rotation)
     2. update the trust registry (§15.2)
     3. count activity per address and hour, tagging suspicious paths

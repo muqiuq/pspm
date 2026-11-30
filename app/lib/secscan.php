@@ -3,12 +3,14 @@ declare(strict_types=1);
 
 /**
  * The security scan (plan §15.1): every minute it reads the new lines of the security log
- * (blocks from traps and the unknown-host rule follow within a minute); every 5 minutes it
+ * (blocks from traps and the unknown-host rule follow within a minute); every 4 minutes it
  * analyses: trust registry, candidates, AI verdicts, behaviour, traps.
  */
 final class SecScan
 {
     public const MAX_LINES = 200000;
+    /** Seconds between two analysis rounds: 4 minutes, less 10 s so the one-minute timer lands on the 4th minute, not the 5th. */
+    public const ANALYSE_SECS = 230;
     public const TAGS = [
         'env' => '#/\.env(\.|$)#', 'git' => '#/\.(git|svn|hg)/#', 'wordpress' => '#/(wp-login\.php|wp-admin|xmlrpc\.php|wp-content/plugins)#',
         'phpmyadmin' => '#/(phpmyadmin|pma|myadmin)#', 'cgi' => '#/cgi-bin/#', 'traversal' => '#\.\./|%2e%2e#', 'passwd' => '#/etc/(passwd|shadow)#',
@@ -34,7 +36,7 @@ final class SecScan
      * One scan round, in two parts with their own locks, so a slow AI model never holds up
      * reading the log:
      *   "ingest"  (pspm-secscan, every minute): read the security log, fast blocks, aggregates
-     *   "analyse" (pspm-analyse, every minute, works when due: every 5 min or on "Run now"):
+     *   "analyse" (pspm-analyse, every minute, works when due: every 4 min or on "Run now"):
      *             AI verdicts, behaviour, honeypots
      *   "all"     (tests, --full): both; $forceFull forces the analysis
      */
@@ -45,7 +47,7 @@ final class SecScan
         if ($part !== 'ingest') {
             $last = self::state('last_full');
             $now = self::state('run_now');
-            if ($forceFull || $now || !$last || time() - strtotime($last['at']) >= 290) {
+            if ($forceFull || $now || !$last || time() - strtotime($last['at']) >= self::ANALYSE_SECS) {
                 $out['full'] = self::locked(424243, 'analyse', function () use ($now, $forceFull) {
                     if ($now) DB::q("DELETE FROM scan_state WHERE key = 'run_now'");
                     $r = self::analyse((bool)$now || $forceFull);

@@ -1,5 +1,5 @@
 [Unit]
-Description=PSPM security analysis (timer; the analysis itself runs every 5 minutes or on Run now)
+Description=PSPM security analysis (timer; the analysis itself runs every 4 minutes or on Run now)
 
 [Timer]
 OnBootSec=3min

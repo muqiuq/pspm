@@ -167,7 +167,7 @@ final class Dashboard
     {
         $ai = AI::settings();
         $scan = Settings::get('scan', []);
-        // two parts: reading the log (every minute) and the analysis (every 5 minutes, may run long with slow models)
+        // two parts: reading the log (every minute) and the analysis (every 4 minutes, may run long with slow models)
         $run = DB::one("SELECT started_at FROM scan_runs WHERE kind IN ('ingest', 'scan') ORDER BY id DESC LIMIT 1");
         $analysis = DB::one("SELECT started_at, finished_at FROM scan_runs WHERE kind IN ('analyse', 'scan') ORDER BY id DESC LIMIT 1");
         $runAge = $run ? time() - strtotime($run['started_at']) : null;

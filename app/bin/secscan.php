@@ -1,7 +1,7 @@
 <?php
 // The security scan, as pspm:
 //   secscan.php            read the security log (pspm-secscan.timer, every minute)
-//   secscan.php --analyse  the analysis when due (pspm-analyse.timer, every minute; works every 5 min or on Run now)
+//   secscan.php --analyse  the analysis when due (pspm-analyse.timer, every minute; works every 4 min or on Run now)
 //   secscan.php --full     both, the analysis at once
 declare(strict_types=1);
 require __DIR__ . '/../lib/bootstrap.php';

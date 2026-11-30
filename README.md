@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.5.0" src="https://img.shields.io/badge/version-0.5.0-2b6cb0">
+  <img alt="Version 0.5.1" src="https://img.shields.io/badge/version-0.5.1-2b6cb0">
   <img alt="Debian 13" src="https://img.shields.io/badge/Debian-13-a81d33">
   <img alt="nginx 1.26 with Lua" src="https://img.shields.io/badge/nginx-1.26_%2B_Lua-009639">
   <img alt="PHP 8.4" src="https://img.shields.io/badge/PHP-8.4-777bb4">
@@ -114,7 +114,7 @@ opens access, tests the new configuration, switches to it atomically and rolls b
   - external blocklists, login bans, blocks that escalate from 1 to 7 to 30 days, and a trust registry of
     addresses that are never blocked.
 - **AI-assisted security scan** with any OpenAI-compatible API (e.g. OpenRouter):
-  - verdicts on suspicious addresses every 5 minutes, and a verifier model for automatic blocks;
+  - verdicts on suspicious addresses every 4 minutes, and a verifier model for automatic blocks;
   - behaviour analysis (brute force, enumeration, scraping, leaked links) with reaction deadlines;
   - an injection check before the model, pseudonyms instead of addresses, guards no AI can override, a circuit
     breaker, and the AI log.

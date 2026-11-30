@@ -258,7 +258,7 @@ $ai = AI::settings(); $smtp = Notify::smtp(); $uh = Settings::get('unknown_hosts
           'number', '', ['min' => '0', 'max' => '1', 'step' => '0.01']) ?>
       <?= f_check('ai_authorised', 'Also analyse authorised actors (pseudonymised; reported, never blocked)', (bool)$ai['analyse_authorised']) ?>
       <?= f_text('reaction_hours', 'Reaction time for risky findings (hours)', $ai['reaction_hours'], [], 'No reaction within this time blocks the (untrusted) address.', 'number') ?>
-      <?= f_text('round_minutes', 'AI time per analysis round (minutes)', intdiv((int)$ai['round_budget'], 60), [], 'After this, no new batch starts; the rest comes back in the next round (every 5 minutes). 1–60.', 'number') ?>
+      <?= f_text('round_minutes', 'AI time per analysis round (minutes)', intdiv((int)$ai['round_budget'], 60), [], 'After this, no new batch starts; the rest comes back in the next round (every 4 minutes). 1–60.', 'number') ?>
     <?= $end ?>
   </div>
   <div class="col-lg-6">
@@ -268,7 +268,7 @@ $ai = AI::settings(); $smtp = Notify::smtp(); $uh = Settings::get('unknown_hosts
       <?= f_check('traps_enabled', 'Honeypots', (bool)(Settings::get('traps', [])['enabled'] ?? true)) ?>
       <?= f_check('firewall_enforcement', 'Firewall enforcement (blocks and blocklists drop on every port)', (bool)Settings::get('firewall_enforcement')) ?>
       <?= f_text('authorised_days', 'Authorised addresses expire after (days without a new authorisation)', (int)(Settings::get('trust', [])['authorised_days'] ?? 30), [], '', 'number') ?>
-      <?= f_text('behaviour_hours', 'Search for risky behaviour every (hours)', Behaviour::intervalHours(), [], 'Default 12. Looks at the last 24 hours each time. Reaction deadlines and reminders are checked every 5 minutes regardless.', 'number') ?>
+      <?= f_text('behaviour_hours', 'Search for risky behaviour every (hours)', Behaviour::intervalHours(), [], 'Default 12. Looks at the last 24 hours each time. Reaction deadlines and reminders are checked every 4 minutes regardless.', 'number') ?>
       <?= f_check('pki_strict', 'Strict certificates: from a CA that PSPM issues with, only certificates PSPM issued count', (bool)(Settings::get('pki', [])['strict'] ?? true)) ?>
     <?= $end ?>
     <?php $ch = Settings::challenge(); $hashes = (($ch['count_min'] + $ch['count_max']) / 2) * 16 ** $ch['difficulty']; ?>

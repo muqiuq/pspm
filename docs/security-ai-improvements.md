@@ -19,8 +19,8 @@ Where the build differs from the first plan, the section says so (*Built:*).
 
 | Use | Where | What happens |
 |---|---|---|
-| Scan verdicts | `app/lib/secscan.php` (`analyse`) | Every 5 min. Untrusted addresses with, in 24 h, ≥ 10 refused requests, ≥ 20 not-found pages, ≥ 3 unknown host names or a known exploit path become candidates (max. 100). *Since 2026-11-17 the evidence follows the blocking aggressiveness (§7).* They go to the model in batches of 25, pseudonymised: counts, up to 20 paths, 3 user agents. The answer is *block / watch / benign* with a confidence. PSPM blocks on *block* with confidence ≥ 0.85, if the guards allow. |
-| Behaviour findings | `app/lib/behaviour.php` (`analyse`) | Every 12 h by default (setting; *Run now* forces it), over the last 24 h. Fixed detectors (brute force, enumeration, scraping, leaked link, …) open a finding; the model re-rates each finding in its own call. *Attack* blocks at once; anything else gets a reaction deadline (24 h by default). The deadlines and reminders are checked every 5 min. |
+| Scan verdicts | `app/lib/secscan.php` (`analyse`) | Every 4 min (5 until 2026-11-30). Untrusted addresses with, in 24 h, ≥ 10 refused requests, ≥ 20 not-found pages, ≥ 3 unknown host names or a known exploit path become candidates (max. 100). *Since 2026-11-17 the evidence follows the blocking aggressiveness (§7).* They go to the model in batches of 25, pseudonymised: counts, up to 20 paths, 3 user agents. The answer is *block / watch / benign* with a confidence. PSPM blocks on *block* with confidence ≥ 0.85, if the guards allow. |
+| Behaviour findings | `app/lib/behaviour.php` (`analyse`) | Every 12 h by default (setting; *Run now* forces it), over the last 24 h. Fixed detectors (brute force, enumeration, scraping, leaked link, …) open a finding; the model re-rates each finding in its own call. *Attack* blocks at once; anything else gets a reaction deadline (24 h by default). The deadlines and reminders are checked every 4 min. |
 | Honeypot mining | `app/lib/traps.php` (`mine`) | Every 3 h the model proposes trap paths from refused requests; votes and attacker counts promote them through *shadow* to *active*. Up to 500 traps can be active today. |
 
 **Already solid:**
@@ -72,7 +72,7 @@ security log ──▶ nginx, every request
                    active honeypot (one of the 300 best) ─▶ block at once, no AI
                      │
                      ▼
-              scan job, every 5 min: per address, 24 h of evidence
+              scan job, every 4 min: per address, 24 h of evidence
               candidates: untrusted addresses over the thresholds
                      │
                      ▼
@@ -244,7 +244,7 @@ one field group per model:
   starts, and the remaining addresses come back in the next round. The AI log labels each
   call with its batch (2/7) and shows its size.
   Since AI calls can take minutes, the analysis runs as its own service (`pspm-analyse`,
-  every minute, working every 5 minutes or on *Run now*); reading the log
+  every minute, working every 4 minutes or on *Run now*); reading the log
   (`pspm-secscan`) stays every minute and is never held up by a model.
 - **The confidence threshold, reaction time and *analyse authorised actors*** stay in the
   AI card. They apply to the decisions, not to one model. *Built:* the card is called
