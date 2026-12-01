@@ -10,12 +10,6 @@ final class PKI
 {
     public const DURATIONS = ['7' => '1 week', '30' => '1 month', '91' => '3 months', '182' => '6 months',
         '365' => '1 year', '730' => '2 years', '1095' => '3 years', '2190' => '6 years'];
-    private const WORDS = ['anchor', 'basil', 'canyon', 'dolphin', 'ember', 'falcon', 'garnet', 'harbor', 'indigo', 'jasmine',
-        'kepler', 'lantern', 'meadow', 'nectar', 'obsidian', 'pebble', 'quartz', 'riddle', 'sapphire', 'thistle', 'umbra',
-        'velvet', 'walnut', 'xenon', 'yonder', 'zinnia', 'aurora', 'bramble', 'cinder', 'drift', 'eclipse', 'fennel',
-        'glimmer', 'hollow', 'ivory', 'juniper', 'kindle', 'lilac', 'marble', 'nimbus', 'orchard', 'prism', 'quiver',
-        'rustle', 'saffron', 'tundra', 'upland', 'vortex', 'willow', 'yarrow'];
-
     // ---------------------------------------------------------------- passphrases and key wrapping
 
     public static function passphraseProblem(string $p): ?string
@@ -27,14 +21,32 @@ final class PKI
 
     public static function generatePassphrase(): string
     {
-        $w = [];
-        for ($i = 0; $i < 5; $i++) $w[] = self::WORDS[random_int(0, count(self::WORDS) - 1)];
-        return implode('-', $w);
+        return Crypto::token(24);
     }
 
     public static function p12Password(): string
     {
-        return self::WORDS[random_int(0, count(self::WORDS) - 1)] . str_pad((string)random_int(0, 9999), 4, '0', STR_PAD_LEFT);
+        return Crypto::token(20);
+    }
+
+    /** The forms use null for an explicitly unrestricted certificate. */
+    public static function selectedSites(mixed $mode, mixed $sites): ?array
+    {
+        if ($mode === 'all') return null;
+        if ($mode !== 'some' || !is_array($sites)) throw new InvalidArgumentException('Invalid certificate scope.');
+        return $sites;
+    }
+
+    private static function scopeValue(?array $sites): string
+    {
+        if ($sites === null) return 'all';
+        if (!$sites) throw new InvalidArgumentException('Choose at least one site for a restricted certificate.');
+        foreach ($sites as $id) {
+            if (!Validate::uuid($id) || !DB::val('SELECT 1 FROM sites WHERE id = ?', [$id])) {
+                throw new InvalidArgumentException('Choose an existing site for the certificate.');
+            }
+        }
+        return implode(',', array_unique($sites));
     }
 
     public static function wrap(string $keyPem, string $passphrase, string $caId, string $fp): string
@@ -210,8 +222,9 @@ final class PKI
      * Issue a client certificate. Returns ['cert' => row, 'p12' => binary, 'password' => …].
      * The client key exists only in memory and inside the .p12; it is never stored.
      */
-    public static function issue(string $caId, string $passphrase, string $cn, int $days, string $label, array $scope, bool $compat, int $userId): array
+    public static function issue(string $caId, string $passphrase, string $cn, int $days, string $label, ?array $scope, bool $compat, int $userId): array
     {
+        $scopeStr = self::scopeValue($scope);
         $ca = DB::one('SELECT * FROM cas WHERE id = ? AND deleted_at IS NULL', [$caId]);
         if (!$ca) throw new InvalidArgumentException('Unknown CA.');
         if (!preg_match('/^[A-Za-z0-9._@+-]{1,64}$/', $cn)) throw new InvalidArgumentException('Subject: user@domain or a domain (letters, digits, . _ @ + -).');
@@ -231,7 +244,6 @@ final class PKI
         sodium_memzero($keyPem);
         $info = self::info($certPem);
         $id = Crypto::uuid();
-        $scopeStr = $scope ? implode(',', $scope) : 'all';
         DB::q('INSERT INTO client_certs (id, ca_id, serial, subject_cn, label, fingerprint_sha1, fingerprint_sha256, scope, cert_pem, not_before, not_after, issued_by)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             [$id, $caId, dechex($serial), $cn, $label, self::fingerprint($certPem, 'sha1'), self::fingerprint($certPem), $scopeStr, $certPem,
@@ -271,9 +283,9 @@ final class PKI
         State::publish('certs', 'trusted');
     }
 
-    public static function setScope(string $certId, array $scope): void
+    public static function setScope(string $certId, ?array $scope): void
     {
-        $s = $scope ? implode(',', $scope) : 'all';
+        $s = self::scopeValue($scope);
         DB::q('UPDATE client_certs SET scope = ? WHERE id = ?', [$s, $certId]);
         Audit::log('cert.scope', "cert:$certId", ['scope' => $s]);
         State::publish('certs');

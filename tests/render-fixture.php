@@ -38,6 +38,16 @@ if (($argv[2] ?? '') === 'strip') {
         $s['routes'][] = $route('rsite2', '/site2/', ['conditions' => ['public']], true);
         $s['routes'][] = $route('rsite3', '/site3/', [], true);
         $s['routes'][] = $route('rother', '/other/', ['conditions' => ['public']], false);
+        foreach (['public' => ['access' => ['conditions' => ['public']]], 'private' => []] as $policy => $overrides) {
+            foreach ([200, 204, 404] as $code) {
+                $s['routes'][] = ['id' => "r$policy$code", 'match' => 'exact', 'paths' => ["/$policy-$code"], 'listeners' => ['http'],
+                    'action' => 'status', 'status' => $code, 'overrides' => $overrides];
+            }
+            foreach ([301, 302, 303, 307, 308] as $code) {
+                $s['routes'][] = ['id' => "r$policy$code", 'match' => 'exact', 'paths' => ["/$policy-$code"], 'listeners' => ['http'],
+                    'action' => 'redirect', 'redirect_code' => $code, 'redirect_url' => 'https://destination.example.test/path?q=1', 'overrides' => $overrides];
+            }
+        }
     }
     unset($s);
 }

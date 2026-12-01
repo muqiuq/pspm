@@ -463,8 +463,13 @@ final class Renderer
         $i = '        ';
         $ov = $r['overrides'];
         $o = $this->routeAccess($s, $r, $i);
-        if ($r['action'] === 'status') return $o . "{$i}return {$r['status']};\n";
-        if ($r['action'] === 'redirect') return $o . "{$i}return {$r['redirect_code']} \"{$r['redirect_url']}\";\n";
+        // Route responses run after the inherited access_by_lua gate.
+        if ($r['action'] === 'status') {
+            return $o . "{$i}content_by_lua_block { return ngx.exit({$r['status']}) }\n";
+        }
+        if ($r['action'] === 'redirect') {
+            return $o . "{$i}content_by_lua_block { return ngx.redirect(" . $this->luaStr($r['redirect_url']) . ", {$r['redirect_code']}) }\n";
+        }
 
         $bid = $ov['backend'] ?? $s['proxy']['backend'];
         $b = $this->backends[$bid] ?? null;

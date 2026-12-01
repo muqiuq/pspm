@@ -23,6 +23,10 @@ $calls = fn(string $purpose) => (int)DB::val('SELECT count(*) FROM ai_calls WHER
 $fake = fn() => array_map(fn($l) => json_decode($l, true), array_filter(explode("\n", (string)file_get_contents('/tmp/fake-ai.jsonl'))));
 
 $setModel('fake-main');
+$newKey = Crypto::seal('fake-key');
+DB::q("UPDATE settings SET value = value || ?::jsonb WHERE key = 'ai'", [json_enc(['key_enc' => $newKey])]);
+Settings::setScanMode('enforce');
+check(AI::settings()['key_enc'] === $newKey, 'changing scan mode preserves credentials updated since the scan read its settings');
 check(AI::available(), 'the main model is configured (fake API on 127.0.0.1: plain HTTP allowed for a local service)');
 check(AI::urlProblem('http://ai.example.test/v1') !== null && AI::urlProblem('http://127.0.0.1:8099/v1') === null, 'plain HTTP only for this box');
 $t = AI::test('main');

@@ -26,7 +26,7 @@ $g['admin_access'] = ['lan', 'cleared', 'cert'];
 Settings::saveGlobal($g);
 PKI::createCA('Screens Clients', 10, 'screens passphrase long enough');
 $ca = (string)DB::val("SELECT id FROM cas LIMIT 1");
-PKI::issue($ca, 'screens passphrase long enough', 'anna@pspm.test', 365, 'Anna, laptop', [], false, $uid);
+PKI::issue($ca, 'screens passphrase long enough', 'anna@pspm.test', 365, 'Anna, laptop', null, false, $uid);
 Access::createLink($sid, 'Visitor', 7 * 86400, null, null, '/');
 Access::createLink(null, 'Admin from home', 86400, null, 5, '/');
 Revisions::commit('screens');

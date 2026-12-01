@@ -100,12 +100,18 @@ final class AI
     /** The effective configuration of a model role: model, base_url, key_enc, daily_cap (+ type, threshold for the check). */
     public static function model(string $role = 'main'): array
     {
-        $s = self::settings();
+        $settings = $role === 'main' ? [] : (array)Settings::get("ai_$role", []);
+        return self::effectiveModel($role, self::settings(), $settings);
+    }
+
+    /** Resolve exactly which credential and destination a caller will use, including inherited keys. */
+    public static function effectiveModel(string $role, array $s, array $settings): array
+    {
         $main = ['role' => 'main', 'model' => (string)$s['model'], 'base_url' => (string)$s['base_url'],
             'key_enc' => (string)$s['key_enc'], 'daily_cap' => (int)$s['daily_cap'], 'timeout' => (int)$s['timeout']];
         if ($role === 'main') return $main;
         if ($role === 'check') {
-            $c = array_replace(self::CHECK_DEFAULTS, (array)Settings::get('ai_check', []));
+            $c = array_replace(self::CHECK_DEFAULTS, $settings);
             if (!isset(self::CHECK_TYPES[$c['type']])) $c['type'] = 'decisions';
             if ($c['same_as_main']) {
                 $c['key_enc'] = $main['key_enc'];                        // the main model's key (one OpenRouter key is enough)
@@ -117,7 +123,7 @@ final class AI
                 'timeout' => (int)$c['timeout'], 'positive_labels' => (string)($c['positive_labels'] ?: self::CHECK_DEFAULTS['positive_labels'])];
         }
         if ($role === 'verify') {
-            $v = array_replace(self::VERIFY_DEFAULTS, (array)Settings::get('ai_verify', []));
+            $v = array_replace(self::VERIFY_DEFAULTS, $settings);
             if ($v['same_as_main']) { $v['base_url'] = $main['base_url']; $v['key_enc'] = $main['key_enc']; }
             return ['role' => 'verify', 'model' => (string)$v['model'], 'base_url' => (string)$v['base_url'], 'key_enc' => (string)$v['key_enc'],
                 'daily_cap' => (int)$v['daily_cap'], 'same_as_main' => (bool)$v['same_as_main'], 'timeout' => (int)$v['timeout']];
@@ -127,9 +133,13 @@ final class AI
 
     public static function configured(string $role = 'main'): bool
     {
-        $m = self::model($role);
+        return self::modelConfigured(self::model($role));
+    }
+
+    public static function modelConfigured(array $m): bool
+    {
         if ($m['model'] === '' || $m['base_url'] === '') return false;
-        if ($role === 'check' && $m['type'] === 'classifier') return true;   // a key is optional (a local classifier needs none)
+        if ($m['role'] === 'check' && $m['type'] === 'classifier') return true;   // a key is optional (a local classifier needs none)
         return $m['key_enc'] !== '' || self::isLocal($m['base_url']);
     }
 

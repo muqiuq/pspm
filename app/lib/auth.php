@@ -104,7 +104,7 @@ final class Auth
         return [true, ''];
     }
 
-    public static function verifyOtp(string $code): bool
+    public static function verifyOtp(string $code, bool $enrolling = false): bool
     {
         $u = self::user();
         if (!$u || !$u['totp_secret_enc']) return false;
@@ -112,8 +112,10 @@ final class Auth
         $secret = Crypto::open($u['totp_secret_enc']);
         $step = Totp::verify($secret, $code, (int)$u['totp_last_step']);
         if ($step === null) { self::recordFailure(IP::remote(), $u['username'], $u); return false; }
-        DB::q('UPDATE users SET totp_last_step = ? WHERE id = ?', [$step, $u['id']]);
-        return true;
+        return DB::q('UPDATE users SET totp_last_step = ?, totp_confirmed = true,
+                          updated_at = CASE WHEN totp_confirmed THEN updated_at ELSE now() END
+                      WHERE id = ? AND NOT disabled AND totp_secret_enc = ? AND totp_last_step < ? AND totp_confirmed = ?',
+            [$step, $u['id'], $u['totp_secret_enc'], $step, !$enrolling])->rowCount() === 1;
     }
 
     /** Password and OTP both passed: the session becomes 'full' under a new id. */

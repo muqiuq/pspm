@@ -5,17 +5,17 @@ declare(strict_types=1);
 $u = Auth::user() ?? redirect('/login');
 if (Auth::full() || $u['must_change_password'] || $u['totp_confirmed']) redirect(Auth::nextStep());
 if (!$u['totp_secret_enc']) {
-    $secret = Totp::newSecret();
-    DB::q('UPDATE users SET totp_secret_enc = ?, totp_last_step = 0 WHERE id = ?', [Crypto::seal($secret), $u['id']]);
-} else {
-    $secret = Crypto::open($u['totp_secret_enc']);
+    DB::q('UPDATE users SET totp_secret_enc = ?, totp_last_step = 0 WHERE id = ? AND totp_secret_enc IS NULL AND NOT totp_confirmed',
+        [Crypto::seal(Totp::newSecret()), $u['id']]);
+    Auth::refresh();
+    $u = Auth::user() ?? redirect('/login');
+    if ($u['totp_confirmed'] || !$u['totp_secret_enc']) redirect(Auth::nextStep());
 }
+$secret = Crypto::open($u['totp_secret_enc']);
 $error = '';
 if (is_post()) {
     Auth::checkCsrf();
-    $step = Totp::verify($secret, (string)post('code'), 0);
-    if ($step !== null) {
-        DB::q('UPDATE users SET totp_confirmed = true, totp_last_step = ?, updated_at = now() WHERE id = ?', [$step, $u['id']]);
+    if (Auth::verifyOtp((string)post('code'), true)) {
         Audit::log('user.otp_enrol', 'user:' . $u['username']);
         Auth::completeLogin();
         $next = $_COOKIE['__Host-pspm-next'] ?? '/';

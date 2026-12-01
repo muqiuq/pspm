@@ -103,8 +103,16 @@ final class Settings
     public static function get(string $key, mixed $default = null): mixed
     {
         if (!array_key_exists($key, self::$cache)) {
-            $v = DB::val('SELECT value FROM settings WHERE key = ?', [$key]);
-            self::$cache[$key] = $v === null ? null : json_dec($v);
+            if (in_array($key, ['ai', 'ai_check', 'ai_verify'], true)) {
+                // Read the shared credential and each role's destination from one committed version.
+                $models = ['ai' => null, 'ai_check' => null, 'ai_verify' => null];
+                foreach (DB::all("SELECT key, value FROM settings WHERE key IN ('ai', 'ai_check', 'ai_verify')") as $row) {
+                    $models[$row['key']] = json_dec($row['value']);
+                }
+                self::$cache = array_replace(self::$cache, $models);
+            } else {
+                self::$cache[$key] = json_dec(DB::val('SELECT value FROM settings WHERE key = ?', [$key]));
+            }
         }
         $v = self::$cache[$key];
         if ($v === null) return $default ?? (self::RUNTIME_DEFAULTS[$key] ?? null);
@@ -120,5 +128,14 @@ final class Settings
                ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = now(), updated_by = excluded.updated_by',
             [$key, json_enc($value), Audit::actor()]);
         self::$cache[$key] = $value;
+    }
+
+    /** A mode switch may race a settings save. Update only the mode in the current provider configuration. */
+    public static function setScanMode(string $mode): void
+    {
+        DB::q("INSERT INTO settings (key, value, updated_at, updated_by) VALUES ('ai', ?::jsonb, now(), ?)
+               ON CONFLICT (key) DO UPDATE SET value = settings.value || excluded.value, updated_at = now(), updated_by = excluded.updated_by",
+            [json_enc(['mode' => $mode]), Audit::actor()]);
+        unset(self::$cache['ai'], self::$cache['ai_check'], self::$cache['ai_verify']);
     }
 }

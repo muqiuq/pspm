@@ -43,6 +43,7 @@ echo "--- honeypots: the 300 best"
 php /src/tests/traps-check.php
 echo "--- access links (site and admin UI)"
 php /src/tests/access-check.php
+php /src/tests/credential-races.php
 echo "--- model writes (the functions behind the MCP write tools)"; php /src/tests/model-write-check.php
 echo "--- export/import"
 php /src/tests/export-check.php export

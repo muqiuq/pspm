@@ -396,7 +396,7 @@ ok($plain && !array_filter($plain, fn($x) => str_contains($x, 'X-Forwarded-Prefi
 $sx = $sd; $sx['sites'][0]['routes'][] = ['id' => 'rx', 'match' => 'exact', 'paths' => ['/site1'], 'listeners' => ['all'], 'action' => 'status', 'status' => 204,
     'redirect_url' => '', 'redirect_code' => 302, 'overrides' => []];
 $sxc = (new Renderer(['id' => 9, 'document' => $sx], $facts))->render()['files']['sites/app.example.ch.conf'];
-ok((bool)preg_match('#location = /site1 \{\n        return 204;#', $sxc) && !str_contains($sxc, 'ngx.redirect("/site1/"'), 'a route of its own for /site1: no automatic redirect (no duplicate location)');
+ok((bool)str_contains($sxc, "location = /site1 {\n        content_by_lua_block { return ngx.exit(204) }") && !str_contains($sxc, 'ngx.redirect("/site1/"'), 'a route of its own for /site1: no automatic redirect (no duplicate location)');
 // a public path on a protected site (and the other way round): the redirect /site1 → /site1/ has the route's access
 $sa = $doc; $sa['sites'][0]['routes'][] = array_replace($strip, ['paths' => ['/site1/'], 'overrides' => ['access' => ['conditions' => ['public'], 'signin' => 'none']]]);
 $sa['sites'][0]['routes'][] = array_replace($strip, ['id' => 'rs2', 'paths' => ['/site2/'], 'overrides' => ['access' => ['conditions' => ['lan']]]]);

@@ -25,6 +25,7 @@ c=$(curl -sk -o /dev/null -w '%{http_code}' --cert /tmp/up-ok.pem --resolve up.p
 # a security-log line as the old nginx wrote it: no shape fields
 printf '{"t":"%s","ip":"198.51.100.77","host":"up.pspm.test","site":"","port":"443","m":"GET","uri":"/old-line","nuri":"/old-line","st":"403","ust":"","ua":"curl/8","bs":"0","out":"denied"}\n' \
     "$(date -u +%FT%TZ)" >> /var/log/nginx/pspm-security.log
+old_schema=$(pp schema) || exit 1
 live_before=$(readlink -f /etc/pspm/nginx/current)
 
 # ---- 2. the working tree as the next commit on origin; install.sh update
@@ -34,19 +35,34 @@ live_before=$(readlink -f /etc/pspm/nginx/current)
 new=$(git -C /opt/pspm rev-parse --short HEAD); newver=$(cat /opt/pspm/app/VERSION)
 # exit 2 is "OK with warnings" (the box has no real certificates and no NTP)
 [[ ( $rc == 0 || $rc == 2 ) && $new != "$old" ]] && ok "install.sh update $oldver → $newver: exit $rc" || bad "install.sh update: exit $rc, $old → $new ($(grep -m3 -E '✗|Result' /root/update.out | paste -sd'|'))"
-grep -q "0009_hardening" /root/update.out && ok "the update named migration 0009" || bad "the update did not name migration 0009: $(grep -i -m3 migrat /root/update.out | paste -sd'|')"
+if (( old_schema < 9 )); then
+    grep -q "0009_hardening" /root/update.out && ok "the update named migration 0009" || bad "the update did not name migration 0009: $(grep -i -m3 migrat /root/update.out | paste -sd'|')"
+fi
 grep -q "CHANGED BY VALIDATION" /root/update.out && bad "the update's apply reported CHANGED BY VALIDATION" || ok "the update's apply: no CHANGED BY VALIDATION line"
 grep -q "Rolling back" /var/log/pspm/install-latest.log && bad "the update rolled back: $(grep -m1 'Rolling back' /var/log/pspm/install-latest.log)" || ok "the update did not roll back"
 
 # ---- 3. the checks, with the new app
 c=$(curl -sk -o /dev/null -w '%{http_code}' "https://$lanip/"); [[ $c == 303 ]] && ok "the UI is back (by IP from the LAN: $c)" || bad "UI after the update: $c"
 runuser -u pspm -- php /srv/pspm/app/current/bin/secscan.php --full >/root/secscan-after.out 2>&1 && ok "the first scan and analysis after the update run" || bad "scan after the update: $(cat /root/secscan-after.out)"
-pp check
+pp check "$old_schema" || bad "stored state after the upgrade"
 grep -q 'lock_hours' /var/lib/pspm/state/meta.tsv && ok "the new snapshot keys are published (meta: lock_hours)" || bad "meta.tsv without lock_hours: $(cat /var/lib/pspm/state/meta.tsv)"
 c=$(curl -sk -o /dev/null -w '%{http_code}' --cert /tmp/up.pem --resolve up.pspm.test:443:127.0.0.1 https://up.pspm.test/)
 [[ $c == 403 ]] && ok "after the update: the revoked certificate is still refused ($c)" || bad "after the update: revoked certificate: $c"
 c=$(curl -sk -o /dev/null -w '%{http_code}' --cert /tmp/up-ok.pem --resolve up.pspm.test:443:127.0.0.1 https://up.pspm.test/)
 [[ $c == 502 || $c == 504 ]] && ok "after the update: the valid certificate still passes ($c)" || bad "after the update: valid certificate: $c"
+# A failed refresh keeps the complete policy. A cold start has no policy until a successful sync.
+status_code() { curl -sk -o /dev/null -w '%{http_code}' --resolve up.pspm.test:443:127.0.0.1 "https://up.pspm.test/$1" "${@:2}"; }
+snapshot=/var/lib/pspm/state/certs.tsv
+mv "$snapshot" /root/up-certs.tsv || exit 1
+curl -fsS http://127.0.0.1:9080/pspm-sync | jq -e '.synced.certs.ready and .synced.certs.error' >/dev/null \
+    && [[ $(status_code status --cert /tmp/up-ok.pem) == 204 && $(status_code status --cert /tmp/up.pem) == 403 ]] \
+    && ok "failed refresh keeps the valid certificate in scope and rejects the revoked one" || bad "last complete certificate policy"
+systemctl restart nginx && [[ $(status_code status --cert /tmp/up-ok.pem) == 403 && $(status_code status --cert /tmp/up.pem) == 403 && $(status_code health) == 200 ]] \
+    && ok "cold start without policy denies certificate access and keeps the public route available" || bad "cold start with missing certificate policy"
+mv /root/up-certs.tsv "$snapshot" || exit 1
+curl -fsS http://127.0.0.1:9080/pspm-sync | jq -e '.synced.certs.ready and (.synced.certs.error == null)' >/dev/null \
+    && [[ $(status_code status --cert /tmp/up-ok.pem) == 204 && $(status_code status --cert /tmp/up.pem) == 403 ]] \
+    && ok "restoring the snapshot resumes valid certificate access without a restart" || bad "certificate policy recovery"
 # the CA is deleted: its revocations stay, nothing it issued passes (docs/security-hardening.md §10.3)
 pp deleteca >/dev/null && /opt/pspm/install.sh apply --yes >/root/apply-delca.out 2>&1; rc=$?
 [[ $rc == 0 ]] && ok "the CA is deleted and the revision applies (exit 0)" || bad "apply after deleting the CA: exit $rc ($(grep -m1 -E '✗|Result' /root/apply-delca.out))"
@@ -64,3 +80,4 @@ c=$(curl -sk -o /dev/null -w '%{http_code}' --resolve up.pspm.test:443:127.0.0.1
 systemctl is-active -q nginx php8.4-fpm pspm-secscan.timer pspm-analyse.timer && ok "nginx, php-fpm and the timers are active" || bad "units after the update: $(systemctl is-active nginx php8.4-fpm pspm-secscan.timer pspm-analyse.timer | paste -sd' ')"
 [[ $live_before != "$live_now" ]] && ok "the update applied a new nginx release ($(basename "$live_before") → $(basename "$live_now"))" || bad "no new nginx release after the update"
 echo "${FAILS:-0} failures"
+exit "$(( ${FAILS:-0} > 0 ))"

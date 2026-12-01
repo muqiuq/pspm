@@ -28,7 +28,7 @@ if ($step === 'setup') {
     echo "revision $rid committed\n";
 } elseif ($step === 'issue') {
     $uid = (int)DB::val('SELECT id FROM users LIMIT 1');
-    $r = PKI::issue((string)DB::val("SELECT id FROM cas WHERE name = 'E2E Clients'"), 'e2e passphrase long enough', 'anna@pspm.test', 30, 'e2e', [], false, $uid);
+    $r = PKI::issue((string)DB::val("SELECT id FROM cas WHERE name = 'E2E Clients'"), 'e2e passphrase long enough', 'anna@pspm.test', 30, 'e2e', null, false, $uid);
     file_put_contents('/var/lib/pspm/tmp/e2e.p12', $r['p12']);
     file_put_contents('/var/lib/pspm/tmp/e2e.pass', $r['password']);
     echo "issued {$r['cert']['fingerprint_sha1']}\n";

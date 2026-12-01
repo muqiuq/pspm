@@ -29,11 +29,23 @@ local function fake_dict()
     local store = {}
     return {
         set = function(_, k, v, ttl) store[k] = { v = v, ttl = ttl }; return true end,
+        safe_add = function(self, k, v, ttl)
+            if store[k] then return nil, "exists" end
+            return self:set(k, v, ttl)
+        end,
         get = function(_, k) return store[k] and store[k].v end,
         delete = function(_, k) store[k] = nil end,
         get_keys = function() local ks = {}; for k in pairs(store) do ks[#ks + 1] = k end; return ks end,
         ttl = function(_, k) return store[k] and store[k].ttl end,
     }
+end
+local cert_dict = fake_dict()
+cert_dict.safe_set = cert_dict.set
+ngx.shared.pspm_cert_policy = cert_dict
+local hashes, sequence = {}, 0
+ngx.md5 = function(data)
+    if not hashes[data] then sequence = sequence + 1; hashes[data] = tostring(sequence) end
+    return hashes[data]
 end
 ngx.time = os.time
 local dir = os.tmpname(); os.remove(dir); os.execute("mkdir -p " .. dir)
@@ -57,6 +69,41 @@ eq(d:ttl("198.51.100.3/32") >= 86000, true, "load: an ended firewall phase: the 
 eq(d:ttl("198.51.100.4/32"), 0, "load: a line without expiry wins")
 eq(d:ttl("198.51.100.5/32") <= 60, true, "load: a single line as before")
 eq(ngx.shared.pspm_meta:get("blocked:count"), 5, "load: the meta count is the key count")
+-- A cold start refuses certificates until a complete policy is available.
+local fp = string.rep("a", 40)
+ngx.var = { ssl_client_verify = "SUCCESS", ssl_client_fingerprint = fp, ssl_client_i_dn = "CN=External" }
+eq(pspm.cert_ok("site"), false, "missing policy refuses even a TLS-verified certificate")
+local function put(data)
+    local f = assert(io.open(dir .. "/certs.tsv", "w"))
+    f:write(data); f:close()
+    return pspm.load("certs")
+end
+local header = "# pspm snapshot certs\n# serial 2\n# strict 1\n# managed Managed\n# refused_issuers Deleted\n"
+eq(put(header .. fp .. "\t0\trevoked\n"), nil, "a legacy snapshot needs republication before it can grant access")
+eq(pspm.cert_ok("site"), false, "an uncounted snapshot cannot authorize a certificate")
+eq(put(header .. "# entries 1\n" .. fp .. "\t0\trevoked\n"), 1, "load a complete policy")
+eq(pspm.cert_ok("site"), false, "revoked certificate denied")
+eq(put(header .. "# entries 1\n"), nil, "truncated policy refused")
+eq(pspm.cert_ok("site"), false, "failed refresh keeps the revocation")
+ngx.var.ssl_client_fingerprint = string.rep("b", 40)
+eq(pspm.cert_ok("site"), true, "last complete policy keeps trust-only CA working")
+ngx.var.ssl_client_i_dn = "CN=Managed"
+eq(pspm.cert_ok("site"), false, "strict policy refuses unknown managed certificate")
+ngx.var.ssl_client_i_dn = "CN=Deleted"
+eq(pspm.cert_ok("site"), false, "deleted CA denied")
+ngx.var.ssl_client_i_dn = "CN=Managed"; ngx.var.ssl_client_fingerprint = fp
+eq(put(header .. "# entries 1\n" .. fp .. "\t0\tsite\n"), 1, "load complete replacement")
+eq(pspm.cert_ok("site"), true, "listed certificate in scope")
+eq(pspm.cert_ok("other"), false, "listed certificate out of scope")
+eq(put(header .. "bad row\n"), nil, "malformed certificate row refused")
+eq(pspm.cert_ok("site"), true, "prior complete policy remains available")
+cert_dict.safe_set = function(self, k, v)
+    if k ~= "error" then return nil, "no memory" end
+    return self:set(k, v)
+end
+eq(put(header .. "# entries 0\n"), nil, "a replacement that cannot fit is refused")
+eq(pspm.cert_ok("other"), false, "memory pressure preserves the previous scope")
+
 os.execute("rm -rf " .. dir)
 
 print(n .. " lua checks, " .. fails .. " failed")

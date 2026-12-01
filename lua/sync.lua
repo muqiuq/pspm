@@ -33,6 +33,9 @@ if args.lock or args.unlock then
     if args.lock then pspm.lock(key, type(args.hours) == "string" and args.hours or nil) else pspm.unlock(key) end
     out = { key = key, locked = args.lock and true or false, locks = pspm.locks() }
 elseif args.status then out = { loaded = pspm.status() }
-else out = { synced = pspm.load_all() } end
+else
+    local synced, err = pspm.load_all()
+    out = { synced = synced, error = err }
+end
 ngx.header["Content-Type"] = "application/json"
 ngx.say(enc(out))

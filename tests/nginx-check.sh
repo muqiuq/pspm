@@ -13,6 +13,7 @@ mkcert /etc/letsencrypt/live/pspm-admin/fullchain.pem /etc/letsencrypt/live/pspm
 mkcert /etc/pspm/tls/ip.crt /etc/pspm/tls/ip.key 192.168.1.10
 mkcert /etc/letsencrypt/live/pspm-signin-peeeeeeee/fullchain.pem /etc/letsencrypt/live/pspm-signin-peeeeeeee/privkey.pem auth.example.ch
 mkdir -p /var/lib/pspm/state /var/www/acme /run/php
+printf '# pspm snapshot certs\n# serial 1\n# entries 0\n# strict 1\n# managed \n# refused_issuers \n' > /var/lib/pspm/state/certs.tsv
 echo "10.0.0.5 app.internal" >> /etc/hosts
 printf '# pspm snapshot blocked\n# serial 1\n# lens4 32\n# lens6 \n203.0.113.7/32\t0\tfw\n' > /var/lib/pspm/state/blocked.tsv
 # nginx -t only warns about two servers with one name (and ignores one): fail on it here
@@ -56,6 +57,14 @@ j=$(pr -H 'X-Forwarded-Prefix: /evil' 'http://printer.example.ch/site1/'); jq -e
 l=$(hdr '/site1?q=2' location); [[ $l == "/site1/?q=2" ]] && ok "/site1 redirects to /site1/ (query kept)" || bad "/site1: $l"
 l=$(hdr '/site2' location); [[ $l == "/site2/" ]] && ok "/site2 redirects too: public like its route, on a site that is not" || bad "/site2: $l"
 st() { pr -o /dev/null -w '%{http_code}' "http://printer.example.ch$1"; }
+for code in 200 204 404 301 302 303 307 308; do
+    [[ $(st "/private-$code") == 403 ]] && ok "gate protects the $code action" || bad "unguarded $code action"
+    [[ $(st "/public-$code") == "$code" ]] && ok "public $code action keeps its code" || bad "public $code action"
+    if (( code >= 301 && code <= 308 )); then
+        [[ $(hdr "/public-$code" location) == 'https://destination.example.test/path?q=1' ]] || bad "public $code Location"
+        [[ -z $(hdr "/private-$code" location) ]] || bad "private $code exposed Location"
+    fi
+done
 c=$(st /site1abc); [[ $c == 403 ]] && ok "/site1abc is not taken: the site's route, with the site's access (403)" || bad "/site1abc: $c"
 c=$(st /site3/x); [[ $c == 403 ]] && ok "/site3/ without an access of its own: the site's (403)" || bad "/site3/x: $c"
 # a backend's X-Accel-Redirect lands in another route: that route's policy applies (docs/security-hardening.md §2)

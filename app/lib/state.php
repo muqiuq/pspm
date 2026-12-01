@@ -15,14 +15,15 @@ final class State
     {
         $names = $names ?: self::NAMES;
         if (!is_dir(PSPM_STATE)) @mkdir(PSPM_STATE, 0750, true);
-        foreach ($names as $n) {
-            [$lines, $meta] = self::build($n);
+        foreach ($names as $n) DB::tx(function () use ($n) {
+            // Serialize the build and rename, so an earlier grant cannot overwrite a later revocation.
             $serial = (int)DB::val('INSERT INTO snapshot_serials (name, serial) VALUES (?, 1)
                 ON CONFLICT (name) DO UPDATE SET serial = snapshot_serials.serial + 1 RETURNING serial', [$n]);
+            [$lines, $meta] = self::build($n);
             $head = "# pspm snapshot $n\n# serial $serial\n# generated " . gmdate('c') . "\n";
             foreach ($meta as $k => $v) $head .= "# $k $v\n";
             write_atomic(PSPM_STATE . "/$n.tsv", $head . implode('', $lines), 0640);
-        }
+        });
         return self::sync();
     }
 
@@ -76,7 +77,7 @@ final class State
                 break;
             case 'certs':
                 foreach (DB::all('SELECT fingerprint_sha1, revoked_at, scope, not_after FROM client_certs') as $r) {
-                    $add($r['fingerprint_sha1'], $r['revoked_at'] ? null : $r['not_after'], $r['revoked_at'] ? 'revoked' : ($r['scope'] ?: 'all'));
+                    $add($r['fingerprint_sha1'], $r['revoked_at'] ? null : $r['not_after'], $r['revoked_at'] ? 'revoked' : ($r['scope'] ?: 'none'));
                 }
                 break;
             case 'traps':
@@ -116,6 +117,7 @@ final class State
             $meta['pinned'] = implode(',', array_column(DB::all("SELECT id FROM traps WHERE pinned AND state = 'active' ORDER BY id"), 'id'));
         }
         if ($name === 'certs') {
+            $meta['entries'] = (string)count($lines);
             // Strict mode (plan §13.3): a certificate from a CA PSPM can issue with counts only if PSPM issued it.
             $meta['strict'] = (Settings::get('pki', [])['strict'] ?? true) ? '1' : '0';
             $meta['managed'] = implode('|', array_column(DB::all('SELECT subject_cn FROM cas WHERE key_wrapped IS NOT NULL AND deleted_at IS NULL ORDER BY 1'), 'subject_cn'));
@@ -164,7 +166,12 @@ final class State
     {
         [$code, $body, $err] = http_get_local('http://127.0.0.1:9080/pspm-sync', 3.0);
         if ($code !== 200) return ['ok' => false, 'error' => $err ?: "HTTP $code"];
-        try { return ['ok' => true] + (array)json_dec($body); } catch (Throwable) { return ['ok' => false, 'error' => 'bad answer']; }
+        try { $result = (array)json_dec($body); } catch (Throwable) { return ['ok' => false, 'error' => 'bad answer']; }
+        if (!isset($result['synced'])) return ['ok' => false, 'error' => $result['error'] ?? 'bad answer'];
+        foreach ($result['synced'] as $name => $status) {
+            if (isset($status['error'])) return ['ok' => false, 'error' => "$name: " . $status['error']] + $result;
+        }
+        return ['ok' => true] + $result;
     }
 
     public static function nginxStatus(): ?array

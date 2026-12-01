@@ -1321,7 +1321,7 @@ Pitfalls of a typical oauth2-proxy setup behind nginx, and what PSPM does instea
 |---|---|
 | Create | Generated on the server: RSA 4096, SHA-256, self-signed root with `CA:TRUE, pathlen:0`, valid 10, 15 or 20 years, unique subject. It signs client certificates directly; nginx is configured with `ssl_verify_depth 1` |
 | Key storage | The private key is **wrapped and stored** in `cas.key_wrapped`. Argon2id (`sodium_crypto_pwhash`, MODERATE limits) derives a key from the passphrase; XChaCha20-Poly1305 encrypts; the CA's id and fingerprint are the associated data, which binds the key to its CA. OpenSSL's PKCS#8 encryption is not used because its PBKDF2 is far cheaper to brute-force |
-| Passphrase | at least 16 characters, or *Generate* (5 random words). Never stored, logged or put in the session; it lives only in the POST that uses it |
+| Passphrase | At least 16 characters. The form suggests a URL-safe string generated from 24 random bytes. The server uses the submitted passphrase to wrap or unlock the key and discards it. |
 | Change passphrase | re-wrap; needs the old passphrase |
 | Export the key | encrypted PKCS#8 PEM with a passphrase of your choice, for offline safekeeping |
 | Import | certificate plus, optionally, its key (PEM, with its password) → re-wrapped. Certificate only = **trust only**: in the bundle, but it cannot issue |
@@ -1335,7 +1335,7 @@ Pitfalls of a typical oauth2-proxy setup behind nginx, and what PSPM does instea
   - subject: `<user>@<domain>` or `<domain>`
   - duration: 1 week to 6 years, never past the CA's expiry
   - label
-  - sites (scope): all, or a selection
+  - scope, either all sites or at least one selected site
   - PKCS#12 compatibility (on by default)
   - the CA passphrase
 - **Steps:**
@@ -1348,10 +1348,9 @@ Pitfalls of a typical oauth2-proxy setup behind nginx, and what PSPM does instea
   6. Wipe the key material (`sodium_memzero`).
 - **Wrong passphrase:** one generic message. 5 failures in 10 minutes per user start a
   cool-down, so the passphrase cannot be brute-forced through the UI.
-- **`.p12` password:** generated as `<word><4 digits>` and shown once. Compatibility mode
-  (3DES/SHA-1) imports into old macOS, iOS, Android and Windows keychains, so the
-  password is only casual protection. Hand over the file and the password through
-  different channels.
+- The **`.p12` password** uses 20 random bytes encoded in URL-safe base64 and appears once.
+  Compatibility mode (3DES/SHA-1) supports older macOS, iOS, Android and Windows keychains.
+  Hand over the file and the password through different channels.
 - **Result page:** rendered in the POST response itself (no redirect, `Cache-Control:
   no-store`); the download starts through a JS Blob. The form uses no file upload, so
   nothing reaches `upload_tmp_dir`. A refresh cannot issue twice because of the nonce.
@@ -1359,9 +1358,11 @@ Pitfalls of a typical oauth2-proxy setup behind nginx, and what PSPM does instea
 
 ### 13.3 Revocation, scopes, strict mode
 
-- **Revoke** in the UI, with a reason. It takes effect on the next request, even on an
-  open connection: the `certs` snapshot feeds a Lua dict keyed by the SHA-1 fingerprint
-  (`$ssl_client_fingerprint`). Its value is either *revoked* or the certificate's scope.
+- **Revocation** takes effect on the next request after nginx loads the certificate policy,
+  including on open connections. nginx checks the snapshot's row count and issuer rules
+  before publishing it. Each worker looks up revocations and scopes by certificate fingerprint.
+  A failed refresh keeps the last complete policy. On a cold start without one, the
+  certificate access condition fails. The Certificates page shows when the policy is pending.
 - **A revoked or out-of-scope certificate counts as no certificate.** The policy's other
   conditions (LAN, cleared) can still let the request in.
 - **Strict mode:** a certificate from a PSPM-managed CA counts only if PSPM issued it.

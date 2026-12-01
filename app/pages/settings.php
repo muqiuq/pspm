@@ -26,30 +26,14 @@ if (is_post() && in_array(post('action'), ['runtime', 'test_mail'], true)) {
     // A stored secret's destination (docs/security-hardening.md §8): sending a stored key or password to
     // another place, while it stays stored, needs password and code again; otherwise nothing is saved.
     $moves = [];
-    $cur = AI::settings();
-    $kept = fn(string $p) => trim((string)post("{$p}_key")) === '' && !isset($_POST["{$p}_key_clear"]);
-    if ($cur['key_enc'] !== '' && $kept('ai') && (trim((string)post('ai_base_url')) ?: AI::DEFAULTS['base_url']) !== $cur['base_url']) $moves[] = 'the API URL of the main model';
-    foreach (['check' => ['Injection check', AI::CHECK_DEFAULTS, 'ai_check'], 'verify' => ['Verification model', AI::VERIFY_DEFAULTS, 'ai_verify']] as $p => [$label, $defaults, $key]) {
-        $m = array_replace($defaults, (array)Settings::get($key, []));
-        $same = isset($_POST["{$p}_same"]);
-        $stored = $same ? $cur['key_enc'] !== '' : (string)$m['key_enc'] !== '';
-        $where = [trim((string)post("{$p}_base_url")), $same, $p === 'check' ? (Validate::enum(post('check_type'), array_keys(AI::CHECK_TYPES)) ?? 'decisions') : ''];
-        $was = [(string)$m['base_url'], (bool)$m['same_as_main'], $p === 'check' ? (string)$m['type'] : ''];
-        if ($stored && $kept($p) && $where !== $was) $moves[] = "the API of the $label";
-    }
     $sm = Notify::smtp();
     if ($sm['pass_enc'] !== '' && trim((string)post('smtp_pass')) === '' && [trim((string)post('smtp_host')), Validate::int(post('smtp_port'), 1, 65535) ?? 587,
         Validate::enum(post('smtp_security'), ['starttls', 'tls', 'none']) ?? 'starttls'] !== [(string)$sm['host'], (int)$sm['port'], (string)$sm['security']]) $moves[] = 'the SMTP relay';
-    if ($moves && !Auth::reauthFresh()) {
-        flash('Changing where a stored key or password is sent (' . implode(', ', $moves) . ') needs your password and code first. Nothing was saved.', 'warning');
-        redirect('/reauth?next=' . rawurlencode('/settings'));
-    }
     $lf = ['max_failures' => Validate::int(post('max_failures'), 3, 1000), 'window_secs' => Validate::int(post('window_mins'), 1, 1440),
         'ban_secs' => Validate::int(post('ban_hours'), 1, 8760)];
     if (in_array(null, $lf, true)) $errors['login'] = 'Sign-in protection: whole numbers within range.';
-    else Settings::set('login', ['max_failures' => $lf['max_failures'], 'window_secs' => $lf['window_secs'] * 60, 'ban_secs' => $lf['ban_secs'] * 3600]);
     $freshAi = Settings::get('ai') === null;   // nothing saved yet: a new installation (docs/security-hardening.md §7.1)
-    $ai = AI::settings();
+    $savedMain = $ai = AI::settings();
     $u = trim((string)post('ai_base_url'));
     if ($u !== '' && ($p = AI::urlProblem($u))) $errors['ai_base_url'] = "Main model, API URL: $p";
     else $ai['base_url'] = $u ?: AI::DEFAULTS['base_url'];
@@ -68,9 +52,8 @@ if (is_post() && in_array(post('action'), ['runtime', 'test_mail'], true)) {
     $ai['reaction_hours'] = Validate::int(post('reaction_hours'), 1, 720) ?? $ai['reaction_hours'];
     $ai['lock_hours'] = Validate::int(post('lock_hours'), 1, 168) ?? $ai['lock_hours'];
     $ai['watch_locks'] = isset($_POST['watch_locks']);
-    Settings::set('ai', $ai);
     // the injection check
-    $ck = array_replace(AI::CHECK_DEFAULTS, (array)Settings::get('ai_check', []));
+    $savedCheck = $ck = array_replace(AI::CHECK_DEFAULTS, (array)Settings::get('ai_check', []));
     $ck['type'] = Validate::enum(post('check_type'), array_keys(AI::CHECK_TYPES)) ?? 'decisions';
     $ck['timeout'] = Validate::int(post('check_timeout'), 10, 900) ?? $ck['timeout'];
     $ck['model'] = preg_match('#^[A-Za-z0-9._:/@-]{0,100}$#', trim((string)post('check_model'))) ? trim((string)post('check_model')) : $ck['model'];
@@ -85,9 +68,8 @@ if (is_post() && in_array(post('action'), ['runtime', 'test_mail'], true)) {
     $pl = trim((string)post('check_labels'));
     if ($pl !== '' && strlen($pl) <= 200 && @preg_match('/' . str_replace('/', '\/', $pl) . '/i', 'x') !== false) $ck['positive_labels'] = $pl;
     elseif ($pl !== '') $errors['check_labels'] = 'Injection labels: a pattern, e.g. injection|jailbreak|^LABEL_1$';
-    Settings::set('ai_check', $ck);
     // the verifier
-    $vf = array_replace(AI::VERIFY_DEFAULTS, (array)Settings::get('ai_verify', []));
+    $savedVerify = $vf = array_replace(AI::VERIFY_DEFAULTS, (array)Settings::get('ai_verify', []));
     $vf['model'] = preg_match('#^[A-Za-z0-9._:/@-]{0,100}$#', trim((string)post('verify_model'))) ? trim((string)post('verify_model')) : $vf['model'];
     $vf['same_as_main'] = isset($_POST['verify_same']);
     $u = trim((string)post('verify_base_url'));
@@ -97,14 +79,31 @@ if (is_post() && in_array(post('action'), ['runtime', 'test_mail'], true)) {
     if (isset($_POST['verify_key_clear'])) $vf['key_enc'] = '';
     $vf['daily_cap'] = Validate::int(post('verify_daily_cap'), 1, 100000) ?? $vf['daily_cap'];
     $vf['timeout'] = Validate::int(post('verify_timeout'), 10, 900) ?? $vf['timeout'];
-    Settings::set('ai_verify', $vf);
+    $storedKeys = [$savedMain['key_enc'], $savedCheck['key_enc'], $savedVerify['key_enc']];
+    foreach (['main' => [], 'check' => $ck, 'verify' => $vf] as $role => $proposed) {
+        $next = AI::effectiveModel($role, $ai, $proposed);
+        $old = AI::model($role);
+        if ($next['key_enc'] !== '' && in_array($next['key_enc'], $storedKeys, true)
+            && [$next['key_enc'], $next['base_url'], $next['type'] ?? ''] !== [$old['key_enc'], $old['base_url'], $old['type'] ?? '']) {
+            $moves[] = 'the API of the ' . AI::ROLES[$role];
+        }
+    }
+    if ($moves && !Auth::reauthFresh()) {
+        flash('Changing where a stored key or password is sent (' . implode(', ', $moves) . ') needs your password and code first. Nothing was saved.', 'warning');
+        redirect('/reauth?next=' . rawurlencode('/settings'));
+    }
+    if (!isset($errors['login'])) Settings::set('login', ['max_failures' => $lf['max_failures'], 'window_secs' => $lf['window_secs'] * 60, 'ban_secs' => $lf['ban_secs'] * 3600]);
     // A verifier for enforce (docs/security-hardening.md §7.1): a box that saves its first model without one runs in
     // dry-run until one is set, and may not choose enforce before. An existing box keeps blocking and is warned.
-    if ($freshAi && $ai['model'] !== '' && $ai['mode'] === 'enforce' && !AI::configured('verify')) {
+    if ($freshAi && $ai['model'] !== '' && $ai['mode'] === 'enforce' && !AI::modelConfigured(AI::effectiveModel('verify', $ai, $vf))) {
         $ai['mode'] = 'dry-run'; $ai['verifier_required'] = true;
-        Settings::set('ai', $ai);
         flash('AI blocks on this box need a verification model (an independent second opinion). Until one is set under Models, the scan runs in dry-run: it reports what it would block.', 'warning');
     }
+    DB::tx(function () use ($ai, $ck, $vf) {
+        Settings::set('ai', $ai);
+        Settings::set('ai_check', $ck);
+        Settings::set('ai_verify', $vf);
+    });
     Settings::set('unknown_hosts', ['threshold' => Validate::int(post('unknown_threshold'), 0, 1000) ?? 5, 'window' => 60 * (Validate::int(post('unknown_window'), 1, 1440) ?? 60)]);
     Settings::set('traps', ['enabled' => isset($_POST['traps_enabled'])]);
     Settings::set('trust', ['authorised_days' => Validate::int(post('authorised_days'), 1, 365) ?? 7]);

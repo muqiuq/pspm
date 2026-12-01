@@ -53,7 +53,10 @@ function json_merge_patch(array $target, array $patch): array
 function write_atomic(string $path, string $data, int $mode = 0640): void
 {
     $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
-    if (file_put_contents($tmp, $data) === false) throw new RuntimeException("cannot write $tmp");
+    if (file_put_contents($tmp, $data) !== strlen($data)) {
+        @unlink($tmp);
+        throw new RuntimeException("cannot write $tmp");
+    }
     chmod($tmp, $mode);
     if (!rename($tmp, $path)) { @unlink($tmp); throw new RuntimeException("cannot rename to $path"); }
 }

@@ -155,6 +155,14 @@ check($c === 200 && str_contains($b, '>Test<') && str_contains($b, 'fake-main') 
 // The injection check keeps its fields in these POSTs (the form always sends every field), so only the main model moves.
 $keep = ['check_type' => 'classifier', 'check_model' => 'fake-guard-auth', 'check_base_url' => 'http://127.0.0.1:8099/classify-auth'];
 [, $b] = req('GET', '/settings');
+foreach (['check_key' => 'unused-new-key', 'check_key_clear' => '1'] as $field => $value) {
+    $edit = array_replace($runtime, $keep, ['ai_base_url' => 'http://127.0.0.1:8099/v1', 'check_same' => '1',
+        'check_base_url' => 'https://new.example.test/check', $field => $value]);
+    [$c, , $loc] = req('POST', '/settings', ['_csrf' => csrf($b)] + $edit);
+    [, $b] = req('GET', '/settings');
+    check($c === 303 && $loc === '/reauth?next=%2Fsettings' && !str_contains($b, 'new.example.test'),
+        "settings: changing an inactive $field cannot authorize moving the shared main credential");
+}
 [$c, , $loc] = req('POST', '/settings', ['_csrf' => csrf($b)] + $runtime + $keep + ['ai_base_url' => 'http://127.0.0.1:8098/v1', 'ai_model' => 'fake-main']);
 [, $b] = req('GET', '/settings');
 check($c === 303 && $loc === '/reauth?next=%2Fsettings' && str_contains($b, 'name="ai_base_url" value="http://127.0.0.1:8099/v1"') && str_contains($b, 'Nothing was saved'),

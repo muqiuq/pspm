@@ -71,26 +71,22 @@ final class Access
     {
         if (self::isBanned($ip)) return [false, 'Your address is blocked.', null];
         $host = strtolower($host);
-        $l = DB::one('SELECT * FROM access_links WHERE token_hash = ?', [hash('sha256', $token)]);
-        if ($l) {
-            $hostOk = $l['target'] === 'admin'
-                ? $host !== '' && $host === self::liveAdminHost()
-                : (bool)DB::val('SELECT 1 FROM site_hosts WHERE site_id = ? AND host = ?', [$l['site_id'], $host]);
-            if (!$hostOk) $l = null;
-            else $l['host'] = $host;
-        }
-        if (!$l || $l['revoked_at'] || ($l['valid_until'] && strtotime($l['valid_until']) < time())
-            || ($l['max_uses'] !== null && (int)$l['uses'] >= (int)$l['max_uses'])) {
-            return [false, 'This link is not valid (any more).', null];
-        }
         $cidr = IP::clientCidr($ip);
-        $days = (int)(Settings::get('trust', [])['authorised_days'] ?? 7);
-        DB::tx(function () use ($l, $cidr, $days) {
-            DB::q('UPDATE access_links SET uses = uses + 1, last_used_at = now() WHERE id = ?', [$l['id']]);
+        $l = DB::tx(function () use ($host, $token, $cidr) {
+            $adminHostMatches = $host !== '' && $host === self::liveAdminHost();
+            // The UPDATE serializes redemption with other visits and with revokeLink.
+            $link = DB::one("UPDATE access_links l SET uses = uses + 1, last_used_at = clock_timestamp()
+                WHERE token_hash = ? AND revoked_at IS NULL AND (valid_until IS NULL OR valid_until > clock_timestamp())
+                  AND (max_uses IS NULL OR uses < max_uses)
+                  AND ((target = 'admin' AND ?::boolean)
+                    OR (target = 'site' AND EXISTS (SELECT 1 FROM site_hosts h WHERE h.site_id = l.site_id AND h.host = ?)))
+                RETURNING l.*", [hash('sha256', $token), $adminHostMatches, $host]);
+            if (!$link) return null;
+            $days = (int)(Settings::get('trust', [])['authorised_days'] ?? 7);
             DB::q('INSERT INTO cleared_ips (site_id, ip, link_id, expires_at)
                    VALUES (?, ?::cidr, ?, CASE WHEN ?::int IS NULL THEN NULL ELSE now() + make_interval(secs => ?::int) END)
                    ON CONFLICT (scope, ip) DO UPDATE SET link_id = excluded.link_id, expires_at = excluded.expires_at',
-                [$l['site_id'], $cidr, $l['id'], $l['grant_secs'], $l['grant_secs']]);
+                [$link['site_id'], $cidr, $link['id'], $link['grant_secs'], $link['grant_secs']]);
             if (!IP::isPrivate(explode('/', $cidr)[0])) {
                 // authorised on the link's site only (docs/security-hardening.md §5); a global entry stays global
                 DB::q("INSERT INTO trusted_ips (ip, kind, source, last_seen, expires_at, scopes)
@@ -100,11 +96,13 @@ final class Access
                                            ELSE greatest(trusted_ips.expires_at, excluded.expires_at) END,
                          scopes = CASE WHEN trusted_ips.kind = 'trusted' OR '*' = ANY(trusted_ips.scopes) OR excluded.scopes[1] = ANY(trusted_ips.scopes) THEN trusted_ips.scopes
                                        ELSE trusted_ips.scopes || excluded.scopes END",
-                    [$cidr, 'link:' . $l['id'], $days, $l['site_id'] ?? 'admin']);
+                    [$cidr, 'link:' . $link['id'], $days, $link['site_id'] ?? 'admin']);
             }
+            return $link;
         });
+        if (!$l) return [false, 'This link is not valid (any more).', null];
         putenv('PSPM_ACTOR=link:' . $l['label']);
-        Audit::log('link.use', 'link:' . $l['id'], ['ip' => $cidr, 'site' => $l['host']]);
+        Audit::log('link.use', 'link:' . $l['id'], ['ip' => $cidr, 'site' => $host]);
         State::publish('cleared', 'trusted');
         return [true, 'Access granted.', $l['after_path'] ?: '/'];
     }

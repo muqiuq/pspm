@@ -5,6 +5,7 @@ require '/src/app/lib/bootstrap.php';
 putenv('PSPM_ACTOR=pki-check');
 function check(bool $c, string $what): void { echo ($c ? 'ok   ' : 'FAIL ') . $what . "\n"; if (!$c) exit(1); }
 
+check(strlen(PKI::p12Password()) >= 27 && strlen(PKI::generatePassphrase()) >= 32, 'generated PKI secrets use the new random-token format');
 $pass = 'correct horse battery staple';
 $t = microtime(true);
 $caId = PKI::createCA('Test Clients', 10, $pass);
@@ -14,10 +15,10 @@ check(PKI::info($ca['cert_pem'])['is_ca'], 'CA certificate has CA:TRUE');
 check(PKI::unwrap($ca['key_wrapped'], 'wrong passphrase!!', $caId, $ca['fingerprint_sha256']) === null, 'wrong passphrase does not unwrap');
 check(PKI::unwrap($ca['key_wrapped'], $pass, 'other-id', $ca['fingerprint_sha256']) === null, 'the wrapped key is bound to its CA id');
 $uid = (int)DB::val('SELECT id FROM users LIMIT 1');
-try { PKI::issue($caId, 'wrong passphrase!!', 'anna@example.test', 365, 'x', [], true, $uid); check(false, 'wrong passphrase refused'); }
+try { PKI::issue($caId, 'wrong passphrase!!', 'anna@example.test', 365, 'x', null, true, $uid); check(false, 'wrong passphrase refused'); }
 catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'not correct'), 'wrong passphrase refused at issuance'); }
 foreach ([true, false] as $compat) {
-    $r = PKI::issue($caId, $pass, 'anna@example.test', 365, 'Anna laptop', [], $compat, $uid);
+    $r = PKI::issue($caId, $pass, 'anna@example.test', 365, 'Anna laptop', null, $compat, $uid);
     $f = tempnam('/tmp', 'p12'); file_put_contents($f, $r['p12']);
     exec('openssl pkcs12 ' . ($compat ? '-legacy ' : '') . "-in $f -passin pass:" . escapeshellarg($r['password']) . ' -nokeys -clcerts 2>&1', $out, $rc);
     check($rc === 0 && str_contains(implode("\n", $out), 'BEGIN CERTIFICATE'), '.p12 ' . ($compat ? 'compatible (3DES)' : 'modern (AES)') . ' opens with its password');
@@ -33,12 +34,24 @@ foreach ([true, false] as $compat) {
 }
 check(strlen(DB::val('SELECT fingerprint_sha1 FROM client_certs LIMIT 1')) === 40, 'SHA-1 fingerprint stored like nginx shows it');
 $id = DB::val('SELECT id FROM client_certs LIMIT 1');
+$site = (string)DB::val('SELECT id FROM sites LIMIT 1');
+PKI::setScope($id, PKI::selectedSites('some', [$site]));
+foreach ([[], ['invalid-id'], [Crypto::uuid()]] as $invalidScope) {
+    try { PKI::setScope($id, PKI::selectedSites('some', $invalidScope)); check(false, 'invalid restricted scope'); }
+    catch (InvalidArgumentException) { check(DB::val('SELECT scope FROM client_certs WHERE id = ?', [$id]) === $site, 'invalid scope edit retains previous sites'); }
+}
+try { PKI::issue($caId, $pass, 'empty-scope', 7, '', PKI::selectedSites('some', []), false, $uid); check(false, 'empty scope issuance'); }
+catch (InvalidArgumentException) { check(!DB::val("SELECT 1 FROM client_certs WHERE subject_cn = 'empty-scope'"), 'empty scope does not issue a certificate'); }
+try { PKI::setScope($id, PKI::selectedSites('', [])); check(false, 'missing scope mode'); }
+catch (InvalidArgumentException) { check(DB::val('SELECT scope FROM client_certs WHERE id = ?', [$id]) === $site, 'missing scope mode preserves restriction'); }
+PKI::setScope($id, PKI::selectedSites('all', []));
+check(DB::val('SELECT scope FROM client_certs WHERE id = ?', [$id]) === 'all', 'explicitly unrestricted certificate remains supported');
 PKI::revoke($id, 'test');
 [$lines, $meta] = State::build('certs');
 check(str_contains(implode('', $lines), "\trevoked"), 'revocation is in the certs snapshot');
 check(($meta['managed'] ?? '') === 'Test Clients' && $meta['strict'] === '1', 'strict mode lists the managed CA');
-for ($i = 0; $i < 6; $i++) { try { PKI::issue($caId, 'nope nope nope nope', 'x@example.test', 7, '', [], true, $uid); } catch (InvalidArgumentException) {} }
-try { PKI::issue($caId, $pass, 'x@example.test', 7, '', [], true, $uid); check(false, 'cool-down'); }
+for ($i = 0; $i < 6; $i++) { try { PKI::issue($caId, 'nope nope nope nope', 'x@example.test', 7, '', null, true, $uid); } catch (InvalidArgumentException) {} }
+try { PKI::issue($caId, $pass, 'x@example.test', 7, '', null, true, $uid); check(false, 'cool-down'); }
 catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'Too many'), 'cool-down after 5 wrong passphrases'); }
 DB::q('DELETE FROM pki_failures');
 // a deleted CA keeps its revocations until no release nginx may run lists it (docs/security-hardening.md §10.3)
@@ -51,7 +64,7 @@ check(str_contains(implode('', $lines), "\trevoked"), 'the revocation is still i
 check(($meta['refused_issuers'] ?? '') === 'Test Clients' && ($meta['managed'] ?? '') === '', 'the deleted CA is a refused issuer and no longer managed');
 check(PKI::trustedForRevision() === [], 'the revision no longer carries it');
 check(!DB::val('SELECT 1 FROM cas WHERE name = ?', ['Test Clients']), 'the name is free again');
-try { PKI::issue($caId, $pass, 'late@example.test', 7, '', [], true, $uid); check(false, 'issue with a deleted CA'); }
+try { PKI::issue($caId, $pass, 'late@example.test', 7, '', null, true, $uid); check(false, 'issue with a deleted CA'); }
 catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'Unknown CA'), 'a deleted CA cannot issue'); }
 check(PKI::deleteCA($caId) === null, 'deleting it again does nothing');
 // the same CA imported again comes back as the row it was, with its records

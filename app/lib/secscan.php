@@ -567,8 +567,7 @@ final class SecScan
         $r = Blocks::precision(7, $since)['sources']['ai'] ?? ['blocks' => 0, 'removed' => 0];
         $blocks = $r['blocks']; $removed = $r['removed'];
         if ($blocks < self::FEEDBACK_MIN || $removed <= self::FEEDBACK_SHARE * $blocks) return null;
-        $ai['mode'] = 'dry-run';
-        Settings::set('ai', $ai);
+        Settings::setScanMode('dry-run');
         $note = ['at' => gmdate('c'), 'blocks' => $blocks, 'removed' => $removed];
         Settings::set('scan', array_replace($scan, ['feedback_tripped' => $note]));
         Audit::log('scan.feedback', null, $note);

@@ -1,9 +1,10 @@
 -- PSPM shared Lua: client keys, snapshot loading, lookups (plan §7.5, §11.3).
 -- Snapshot lines: key <TAB> expires-epoch (0 = never) <TAB> value. Header lines start with '#'.
 local _M = {}
+local cert_policy = require "cert_policy"
 
 local DICTS = { cleared = "pspm_cleared", banned = "pspm_banned", blocked = "pspm_blocked",
-                trusted = "pspm_trusted", certs = "pspm_certs", traps = "pspm_traps", meta = "pspm_cfg" }
+                trusted = "pspm_trusted", certs = "pspm_cert_policy", traps = "pspm_traps", meta = "pspm_cfg" }
 local state_dir = "/var/lib/pspm/state"
 
 local bit = require "bit"
@@ -141,19 +142,22 @@ function _M.cert_ok(site)
     if var.ssl_client_verify ~= "SUCCESS" then return false end
     local fp = var.ssl_client_fingerprint
     if not fp or fp == "" then return false end
-    local meta = ngx.shared.pspm_meta
+    local policy = cert_policy.current()
+    if not policy then return false end
     local issuer = issuer_cn(var.ssl_client_i_dn or "")
     -- A CA an admin deleted or stopped trusting is refused by its name until the next apply
     -- drops it from the bundle, whatever PSPM knows about the certificate (docs/security-hardening.md §10.3).
-    if listed(meta:get("certs:refused_issuers"), issuer) then return false end
-    local v = ngx.shared.pspm_certs:get(fp)
-    if v == nil then
+    if listed(policy.refused, issuer) then return false end
+    local row = policy.rows[fp]
+    if not row then
         -- Not issued by PSPM. With strict mode, a certificate from a CA that PSPM issues
         -- with is refused; one from a trust-only CA counts (plan §13.3).
-        if meta:get("certs:strict") ~= "1" then return true end
-        if listed(meta:get("certs:managed"), issuer) then return false end
+        if not policy.strict then return true end
+        if listed(policy.managed, issuer) then return false end
         return true
     end
+    if row.expires > 0 and row.expires <= ngx.time() then return false end
+    local v = row.scope
     if v == "revoked" then return false end
     if v == "all" then return true end
     for s in v:gmatch("[^,]+") do if s == site then return true end end
@@ -305,6 +309,7 @@ end
 -- Rebuild one dict in place: set the new keys first, then delete the stale ones, so no
 -- grant goes missing during a sync.
 function _M.load(name)
+    if name == "certs" then return cert_policy.load(state_dir .. "/certs.tsv") end
     local d = ngx.shared[DICTS[name]]
     if not d then return nil, "no dict" end
     local entries, meta = read_snapshot(name)
@@ -336,13 +341,37 @@ function _M.load(name)
     return n, skipped > 0 and (skipped .. " entries did not fit") or nil
 end
 
-function _M.load_all()
+local function load_snapshots()
     local out = {}
     for name in pairs(DICTS) do
         local n, err = _M.load(name)
-        out[name] = { count = n, error = err, serial = ngx.shared.pspm_meta:get(name .. ":serial") }
+        if name == "certs" then
+            out[name] = cert_policy.status()
+            out[name].error = err
+        else
+            out[name] = { count = n, error = err, serial = ngx.shared.pspm_meta:get(name .. ":serial") }
+        end
     end
     return out
+end
+
+-- Two nginx workers can receive sync requests together. Only one may read the files
+-- and publish their contents at a time, so an older read cannot restore a revoked grant.
+function _M.load_all()
+    local m = ngx.shared.pspm_meta
+    local locked, err = m:safe_add("snapshot_loader", true, 60)
+    if not locked and err == "exists" and ngx.get_phase() == "content" then
+        local deadline = ngx.now() + 2
+        repeat
+            ngx.sleep(0.01)
+            locked, err = m:safe_add("snapshot_loader", true, 60)
+        until locked or err ~= "exists" or ngx.now() >= deadline
+    end
+    if not locked then return nil, "snapshot loader: " .. err end
+    local ok, result = pcall(load_snapshots)
+    m:delete("snapshot_loader")
+    if not ok then return nil, tostring(result) end
+    return result
 end
 
 -- init_by_lua: remember where the snapshots are and load them, so nginx starts with the
@@ -350,8 +379,8 @@ end
 -- its key here, in the master (root), so the workers inherit it.
 function _M.init(dir, challenge_key)
     if dir and dir ~= "" then state_dir = dir end
-    local ok, err = pcall(_M.load_all)
-    if not ok then ngx.log(ngx.ERR, "pspm: loading snapshots failed: ", err) end
+    local loaded, err = _M.load_all()
+    if not loaded then ngx.log(ngx.ERR, "pspm: loading snapshots failed: ", err) end
     local okp, perr = pcall(function() require("pow").init(challenge_key) end)
     if not okp then ngx.log(ngx.CRIT, "pspm: the browser challenge does not load: ", perr) end
 end
@@ -362,6 +391,7 @@ function _M.status()
     for name in pairs(DICTS) do
         out[name] = { serial = m:get(name .. ":serial"), count = m:get(name .. ":count") }
     end
+    out.certs = cert_policy.status()
     out.locks = { count = _M.locks() }
     return out
 end

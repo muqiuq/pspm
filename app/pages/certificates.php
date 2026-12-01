@@ -47,7 +47,7 @@ if (is_post()) {
             flash('Changed. It takes effect with the next apply.');
         } elseif ($a === 'delete_ca' && ($id = Validate::uuid(post('id')))) {
             $n = PKI::deleteCA($id) ?? throw new InvalidArgumentException('Unknown CA.');
-            flash("CA $n deleted. nginx stops trusting it with the next apply; until then every certificate it signed is refused, and its revocations stay in force.");
+            flash("CA $n deleted. Its certificates are refused when nginx loads the policy. The next apply removes the CA from the trust bundle.");
         } elseif ($a === 'export_key' && ($id = Validate::uuid(post('id')))) {
             if ($e = PKI::passphraseProblem((string)post('export_pass'))) throw new InvalidArgumentException('Export password: ' . $e);
             $pem = PKI::exportKey($id, (string)post('passphrase'), (string)post('export_pass'), (int)$u['id']);
@@ -64,16 +64,16 @@ if (is_post()) {
             flash('Passphrase changed.');
         } elseif ($a === 'issue') {
             if (!nonce_consume('issue')) throw new InvalidArgumentException('This form was already used. Open it again.');
-            $scope = array_values(array_filter((array)post('scope', []), fn($s) => Validate::uuid($s)));
+            $scope = PKI::selectedSites(post('scope_mode'), post('scope', []));
             $issued = PKI::issue((string)post('ca'), (string)post('passphrase'), trim((string)post('cn')),
                 (int)(Validate::int(post('days'), 1, 2190) ?? 365), mb_substr(trim((string)post('label')), 0, 100),
-                post('scope_mode') === 'some' ? $scope : [], isset($_POST['compat']), (int)$u['id']);
+                $scope, isset($_POST['compat']), (int)$u['id']);
         } elseif ($a === 'revoke' && ($id = Validate::uuid(post('id')))) {
             PKI::revoke($id, mb_substr(trim((string)post('reason')) ?: 'revoked', 0, 200));
-            flash('Revoked. It is refused from the next request on.');
+            flash('Certificate revocation saved.');
         } elseif ($a === 'scope' && ($id = Validate::uuid(post('id')))) {
-            PKI::setScope($id, post('scope_mode') === 'some' ? array_values(array_filter((array)post('scope', []), fn($s) => Validate::uuid($s))) : []);
-            flash('Scope changed. It takes effect at once.');
+            PKI::setScope($id, PKI::selectedSites(post('scope_mode'), post('scope', [])));
+            flash('Certificate scope saved.');
         }
     } catch (InvalidArgumentException $e) {
         $errors[] = $e->getMessage();
@@ -94,6 +94,19 @@ $certbotActive = Status::unitActive('certbot.timer');
 $certbotNext = Status::timerNext('certbot.timer');
 $daysLeft = fn(string $t) => (int)floor((strtotime($t) - time()) / 86400);
 
+function certificate_scope_fields(array $sites, bool $restricted, array $selected): void
+{ ?>
+    <label class="form-label">Scope
+      <select class="form-select form-select-sm" name="scope_mode">
+        <option value="all" <?= $restricted ? '' : 'selected' ?>>All sites</option>
+        <option value="some" <?= $restricted ? 'selected' : '' ?>>Only the selected sites</option>
+      </select>
+    </label>
+    <div><?php foreach ($sites as $sid => $site): ?>
+      <label class="form-check form-check-inline"><input class="form-check-input" type="checkbox" name="scope[]" value="<?= h($sid) ?>" <?= in_array($sid, $selected, true) ? 'checked' : '' ?>> <?= h($site['hosts'][0]) ?></label>
+    <?php endforeach; ?></div>
+<?php }
+
 page_start('Certificates', '/certificates');
 if ($issued) {
     $c = $issued['cert'];
@@ -111,10 +124,19 @@ if ($issued) {
     header('Cache-Control: no-store');
     page_end();
 }
+$policy = State::nginxStatus()['loaded']['certs'] ?? [];
+$published = DB::val("SELECT serial FROM snapshot_serials WHERE name = 'certs'");
 ?>
 <h1 class="h4 mb-2">Certificates</h1>
 <nav class="mb-3 small"><a href="#server">Server certificates</a> · <a href="#client">Client certificates (PKI)</a></nav>
 <?= errors_box($errors) ?>
+<?php if (!isset($policy['ready'])): ?>
+  <div class="alert alert-warning">PSPM could not confirm which client certificate policy nginx is enforcing.</div>
+<?php elseif (!$policy['ready']): ?>
+  <div class="alert alert-danger">nginx has no complete client certificate policy. Certificate access is paused until the policy loads.</div>
+<?php elseif (!empty($policy['error']) || (string)$policy['serial'] !== (string)$published): ?>
+  <div class="alert alert-warning">nginx is using the last complete client certificate policy. Recent revocations and scope changes may still be pending.</div>
+<?php endif; ?>
 
 <section id="server" class="mb-5">
   <h2 class="h5">Server certificates</h2>
@@ -173,8 +195,7 @@ if ($issued) {
           <input class="form-control form-control-sm d-inline w-auto" name="reason" placeholder="reason"> <button class="btn btn-outline-danger btn-sm">Revoke</button></form>
         <details class="d-inline"><summary class="small d-inline">scope</summary>
           <form method="post" class="mt-1"><?= csrf_field() ?><input type="hidden" name="action" value="scope"><input type="hidden" name="id" value="<?= h($c['id']) ?>">
-            <?= f_check('scope_mode', 'only these sites:', $c['scope'] !== 'all', '', 'some') ?>
-            <?php foreach ($sites as $sid => $s): ?><?= f_check('scope[]', $s['hosts'][0], in_array($sid, explode(',', $c['scope']), true), '', $sid) ?><?php endforeach; ?>
+            <?php certificate_scope_fields($sites, $c['scope'] !== 'all', explode(',', $c['scope'])); ?>
             <button class="btn btn-sm btn-outline-secondary">Save scope</button></form></details>
       <?php endif; ?></td></tr>
   <?php endforeach; ?>
@@ -191,8 +212,7 @@ if ($issued) {
       <div class="col-md-4"><label class="form-label small">Valid for</label><select class="form-select form-select-sm" name="days"><?php foreach (PKI::DURATIONS as $d => $l): ?><option value="<?= $d ?>" <?= $d === '365' ? 'selected' : '' ?>><?= h($l) ?></option><?php endforeach; ?></select></div>
       <div class="col-md-6"><label class="form-label small">Label</label><input class="form-control form-control-sm" name="label" placeholder="Anna, laptop"></div>
       <div class="col-md-6"><label class="form-label small">CA passphrase</label><input class="form-control form-control-sm" type="password" name="passphrase" required autocomplete="off"></div>
-      <div class="col-12"><?= f_check('scope_mode', 'Only for these sites (otherwise all):', false, '', 'some') ?>
-        <?php foreach ($sites as $sid => $s): ?><span class="me-3 d-inline-block"><?= f_check('scope[]', $s['hosts'][0], false, '', $sid) ?></span><?php endforeach; ?></div>
+      <div class="col-12"><?php certificate_scope_fields($sites, $a === 'issue' && post('scope_mode') !== 'all', $a === 'issue' ? (array)post('scope', []) : []); ?></div>
       <div class="col-12"><?= f_check('compat', 'Compatible .p12 (3DES/SHA-1) for older macOS, iOS, Android and Windows keychains', true) ?></div>
     </div>
     <div><button class="btn btn-primary btn-sm">Issue</button> <span class="small text-muted">The client key is never stored; the .p12 is shown once.</span></div>

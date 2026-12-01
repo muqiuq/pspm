@@ -24,7 +24,7 @@ if (is_post()) {
                 if ($ai['mode'] === 'enforce' && !empty($ai['verifier_required']) && !AI::configured('verify')) {
                     throw new InvalidArgumentException('Enforce needs a verification model on this box: set one under Settings → Models first.');
                 }
-                Settings::set('ai', $ai);
+                Settings::setScanMode($ai['mode']);
                 // back to enforce: the feedback rule counts AI blocks from now on, and its note goes
                 if ($ai['mode'] === 'enforce') Settings::set('scan', array_replace(Settings::get('scan', []), ['feedback_since' => SecScan::preciseNow(), 'feedback_tripped' => null]));
                 Audit::log('scan.mode', null, ['mode' => $ai['mode']]);
