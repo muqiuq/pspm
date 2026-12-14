@@ -84,6 +84,31 @@ nginx -p "$strip/" -c nginx.conf -s stop
 kill "$echopid" 2>/dev/null || true
 [[ $fails == 0 ]] || { echo "$fails strip-prefix checks failed"; exit 1; }
 
+# One provider for two domains: printer.example.ch and printer.example.org require sign-in; a stand-in
+# for oauth2-proxy answers 401, so the gate sends each to the sign-in host of its own domain.
+dom=/tmp/release-domains
+rm -rf "$dom"; mkdir -p "$dom"
+mkcert /etc/letsencrypt/live/pspm-signin-peeeeeeee-auth.example.org/fullchain.pem /etc/letsencrypt/live/pspm-signin-peeeeeeee-auth.example.org/privkey.pem auth.example.org
+php /src/tests/render-fixture.php "$dom" domains >/dev/null
+cp -r /src/nginx/static "$dom/static"; cp -r /src/lua "$dom/lua"
+ngt "$dom" >/dev/null
+printf '<?php http_response_code(401);\n' >/tmp/oauth2-401.php
+php -S 127.0.0.1:4181 /tmp/oauth2-401.php >/tmp/oauth2-401.log 2>&1 & o2pid=$!
+php -S 127.0.0.1:8097 /src/tests/echo-backend.php >/tmp/echo-backend.log 2>&1 & echopid=$!
+nginx -p "$dom/" -c nginx.conf
+sleep 1
+fails=0
+loc() { curl -s --resolve "$1:80:127.0.0.1" -H 'Accept: text/html' -o /dev/null -D - "http://$1/x" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p'; }
+l=$(loc printer.example.ch); [[ $l == https://auth.example.ch/oauth2/start?rd=* ]] && ok "example.ch signs in at auth.example.ch" || bad "printer.example.ch: $l"
+l=$(loc printer.example.org); [[ $l == https://auth.example.org/oauth2/start?rd=https%3A%2F%2Fprinter.example.org%2Fx ]] && ok "example.org signs in at auth.example.org" || bad "printer.example.org: $l"
+grep -q 'cookie_domains = \[".example.ch", ".example.org"\]' "$dom/oauth2-proxy/peeeeeeee.cfg" && grep -q 'redirect_url = "/oauth2/callback"' "$dom/oauth2-proxy/peeeeeeee.cfg" \
+    && ok "oauth2-proxy: both cookie domains, Microsoft returns to the host the sign-in started on" || bad "oauth2-proxy config: $(grep -E 'cookie_domains|redirect_url' "$dom/oauth2-proxy/peeeeeeee.cfg")"
+c=$(curl -sk --resolve auth.example.org:443:127.0.0.1 -o /dev/null -w '%{http_code}' https://auth.example.org/oauth2/start)
+[[ $c == 401 ]] && ok "auth.example.org passes /oauth2/ to the provider's oauth2-proxy" || bad "https://auth.example.org/oauth2/start: $c"
+nginx -p "$dom/" -c nginx.conf -s stop
+kill "$o2pid" "$echopid" 2>/dev/null || true
+[[ $fails == 0 ]] || { echo "$fails two-domain sign-in checks failed"; exit 1; }
+
 # The browser challenge (docs/browser-challenge.md §7): the Lua side against the shared vectors, then a
 # running nginx in front of the echo backend. printer.example.ch (plain HTTP) and app.example.ch (TLS,
 # extra listener 8443) have the condition challenge; printer's /api/ is public, app's /members/ requires

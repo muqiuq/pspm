@@ -289,7 +289,9 @@ final class Review
         foreach ($oc as $id => $c) if (!isset($nc[$id])) $add('remove', 'trusted_ca', (string)$id, $c['name']);
         foreach ($np as $id => $p) {
             if (!isset($op[$id])) {
-                $open($add('add', 'signin_provider', (string)$id, $p['name'], [$p['signin_host']]), "new sign-in provider {$p['name']}: tenant {$p['tenant_id']}, client {$p['client_id']}");
+                $i = $add('add', 'signin_provider', (string)$id, $p['name'], Signin::signinHosts($p));
+                $open($i, "new sign-in provider {$p['name']}: tenant {$p['tenant_id']}, client {$p['client_id']}");
+                if (!empty($p['extra_domains'])) $open($i, "sign-in provider {$p['name']} signs in for more domains: " . implode(', ', array_column($p['extra_domains'], 'cookie_domain')));
                 continue;
             }
             $o = $op[$id];
@@ -297,6 +299,12 @@ final class Review
             $i = $add('change', 'signin_provider', (string)$id, $p['name']);
             if ($o['tenant_id'] !== $p['tenant_id'] || $o['client_id'] !== $p['client_id']) $open($i, "sign-in provider {$p['name']} now uses tenant {$p['tenant_id']}, client {$p['client_id']}");
             if (($o['signin_host'] ?? '') !== ($p['signin_host'] ?? '')) $open($i, "sign-in provider {$p['name']} answers on {$p['signin_host']} instead of {$o['signin_host']}");
+            // more domains: a new cookie domain or another sign-in host for one (old revisions have no extra_domains)
+            $oldExtra = array_column($o['extra_domains'] ?? [], 'signin_host', 'cookie_domain');
+            foreach ($p['extra_domains'] ?? [] as $d) {
+                if (!isset($oldExtra[$d['cookie_domain']])) $open($i, "sign-in provider {$p['name']} signs in for one more domain: {$d['cookie_domain']} (sign-in host {$d['signin_host']})");
+                elseif ($oldExtra[$d['cookie_domain']] !== $d['signin_host']) $open($i, "sign-in provider {$p['name']} answers for {$d['cookie_domain']} on {$d['signin_host']} instead of {$oldExtra[$d['cookie_domain']]}");
+            }
             if (in_array('*', $p['email_domains'], true) && !in_array('*', $o['email_domains'], true) || array_diff($p['email_domains'], $o['email_domains'])) {
                 $open($i, "sign-in provider {$p['name']} accepts more e-mail domains: " . implode(', ', $p['email_domains']));
             }

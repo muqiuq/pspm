@@ -290,10 +290,15 @@ verify_signin() {
             sleep 1
         done
         if [[ $ok != 1 ]]; then warn "Sign-in $host: oauth2-proxy does not answer /ready (is login.microsoftonline.com reachable? docker logs pspm-oauth-$(jq -r ".providers[$i].slug" "$sum"))."; continue; fi
-        loc=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 5 -H "Host: $host" -H 'X-Forwarded-Proto: https' -H "X-Forwarded-Host: $host" \
-            "http://127.0.0.1:$port/oauth2/start?rd=https%3A%2F%2F$host%2F")
-        if [[ $loc == "https://login.microsoftonline.com/$tenant/"* ]]; then ok "Sign-in $host redirects to Microsoft"
-        else warn "Sign-in $host: /oauth2/start does not redirect to Microsoft (got: ${loc:-nothing})."; fi
+        # every sign-in host of the provider (more domains: .extra_hosts); Microsoft must return to the same host
+        for host in $(jq -r ".providers[$i] | .signin_host, (.extra_hosts // [])[].host" "$sum"); do
+            loc=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 5 -H "Host: $host" -H 'X-Forwarded-Proto: https' -H "X-Forwarded-Host: $host" \
+                "http://127.0.0.1:$port/oauth2/start?rd=https%3A%2F%2F$host%2F")
+            if [[ $loc != "https://login.microsoftonline.com/$tenant/"* ]]; then warn "Sign-in $host: /oauth2/start does not redirect to Microsoft (got: ${loc:-nothing})."
+            elif [[ $loc != *"redirect_uri=https%3A%2F%2F$host%2Foauth2%2Fcallback"* ]]; then
+                warn "Sign-in $host: Microsoft would not return to https://$host/oauth2/callback (got: $loc)."
+            else ok "Sign-in $host redirects to Microsoft"; fi
+        done
     done
     return 0
 }

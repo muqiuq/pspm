@@ -539,6 +539,7 @@ require __DIR__ . '/mcp_read.php';   // the MCP read tools: registry, examples, 
 require __DIR__ . '/mcp_write.php';   // the MCP write tools: the fields documented once, the registry, the summary of a write
 require __DIR__ . '/challenge.php';   // the browser challenge: validation, settings, renderer, review, MCP fields, vectors
 require __DIR__ . '/normalize.php';   // the checked document is what gets rendered: differences, access fields, byte-identical output
+require __DIR__ . '/signin_domains.php';   // one sign-in provider for several domains: validation, stored form, oauth2-proxy, nginx, review
 
 echo "$n checks, $fails failed\n";
 exit($fails ? 1 : 0);

@@ -172,7 +172,7 @@ page_start($site ? 'Site ' . $site['hosts'][0] : 'New site', '/sites');
       <div class="col-md-6"><?= f_text('denied_url', 'Redirect URL when denied', $form['access']['denied_url'], $errors, '', 'text', 'access.denied_url') ?></div></div>
     <?= f_select('client_certs', 'Client certificates', $form['client_certs'], ['optional' => 'request (optional)', 'off' => 'do not request'], $errors) ?>
     <?php $si = ($form['access']['signin'] ?? []) + Validate::defaultSite()['access']['signin']; $provOpts = ['' => '— none —'];
-          foreach (Signin::providers() as $pid => $pp) $provOpts[$pid] = $pp['name'] . ' (' . $pp['signin_host'] . ')'; ?>
+          foreach (Signin::providers() as $pid => $pp) $provOpts[$pid] = $pp['name'] . ' (' . implode(', ', Signin::cookieDomains($pp)) . ')'; ?>
     <h2 class="h6 mt-3">Sign-in with Microsoft</h2>
     <div class="row">
       <div class="col-md-6"><?= f_select('signin_mode', 'Sign-in', $si['mode'], ['none' => 'none', 'alternative' => 'alternative: the conditions OR signed in', 'required' => 'required: the conditions AND signed in']) ?></div>

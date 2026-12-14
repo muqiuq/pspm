@@ -13,9 +13,22 @@ A site can require a sign-in with a Microsoft (Entra ID) account. PSPM runs oaut
 
 ## In PSPM
 
-1. *Sign-in → Add a provider*: tenant ID, client ID, client secret, sign-in host, accepted e-mail domains.
+1. *Sign-in → Add a provider*: tenant ID, client ID, client secret, sign-in host, accepted e-mail domains. Sites in more than one domain: see *Several domains* below.
 2. On a site: *Sign-in* — **alternative** (LAN *or* signed in) or **required** (*and* signed in); optionally the allowed groups or addresses, and which identity headers the backend gets.
 3. *Changes → Ready to apply*, then `sudo /opt/pspm/install.sh`. It starts the containers, requests the sign-in host's certificate and checks that the sign-in redirects to Microsoft.
+
+## Several domains
+
+One provider can serve sites in several domains, for example `example.com` and `example.org`, both signing in with the same tenant. A browser sends the sign-in cookie only within its own domain, so each domain needs a sign-in host of its own. You don't need a second app registration or a second provider.
+
+1. In Entra, on the same app registration, add one more redirect URI per domain under *Authentication*, e.g. `https://auth.example.org/oauth2/callback`.
+2. In DNS, point the new sign-in host to this box.
+3. In PSPM, edit the provider. Under **More domains**, add one line per domain: the sign-in host, then optionally the cookie domain (empty: the parent of the sign-in host), e.g. `auth.example.org example.org`.
+4. Apply. install.sh requests the certificate of the new sign-in host and checks that it redirects to Microsoft.
+
+The accepted **e-mail domains** are the domains of your users' accounts. They do not depend on the domains of your sites: if every account is `@example.com`, keep `example.com` there, also for the sites in `example.org`.
+
+Users sign in once per domain. Microsoft's own session usually lets them through the second time without a password. A site may have host names in several domains of its provider; PSPM sends each to the sign-in host of its domain.
 
 ## Behaviour
 

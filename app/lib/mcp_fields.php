@@ -75,7 +75,7 @@ final class McpFields
         'access.signin' => ['Microsoft sign-in (Entra ID) through a sign-in provider.', ['null' => false]],
         'access.signin.mode' => ['none; alternative: a signed-in user gets in as well as those the conditions let in (not with the condition challenge); required: the conditions and then the sign-in.',
             ['enum' => ['none', 'alternative', 'required']]],
-        'access.signin.provider' => ['The id of the sign-in provider (list_signin_providers), or empty. Needed when the site or one of its routes signs in; every host name must lie inside the provider\'s cookie domain.',
+        'access.signin.provider' => ['The id of the sign-in provider (list_signin_providers), or empty. Needed when the site or one of its routes signs in; every host name must lie inside one of the provider\'s cookie domains (cookie_domain, extra_domains).',
             ['pattern' => self::UUID_OR_EMPTY]],
         'access.signin.groups' => ['Only members of these Entra groups (object ids) or app roles may sign in. Empty: no limit by group.',
             ['items' => ['pattern' => '^[A-Za-z0-9._@-][A-Za-z0-9 ._@-]{0,127}$']]],
@@ -139,7 +139,14 @@ final class McpFields
         'tenant_id' => ['The Entra tenant (directory) id, a GUID.', ['pattern' => self::GUID]],
         'client_id' => ['The client (application) id of the app registration, a GUID. Its client secret is entered on Sign-in in PSPM, never through MCP.', ['pattern' => self::GUID]],
         'signin_host' => ['The host name the sign-in runs on (oauth2-proxy). No site may use it, and through MCP it may not be the admin host name.', self::HOST],
-        'cookie_domain' => ['The parent domain of the sign-in host and of every site that signs in with it. Empty: the sign-in host\'s parent domain.', self::HOST],
+        'cookie_domain' => ['The parent domain of the sign-in host and of every site that signs in with it. Empty: the sign-in host\'s parent domain. '
+            . 'Sites in another domain: extra_domains.', self::HOST],
+        'extra_domains' => ['More domains whose sites sign in with this provider, e.g. a second company domain of the same tenant. A browser sends the sign-in '
+            . 'cookie only within its domain, so each domain has a sign-in host of its own; add https://<signin_host>/oauth2/callback of each as a redirect URI '
+            . 'of the same app registration in Entra. No cookie domain may lie inside another one of the provider. Users sign in once per domain.',
+            ['maxItems' => Signin::MAX_EXTRA_DOMAINS, 'default' => []]],
+        'extra_domains.*.signin_host' => ['The sign-in host for this domain, e.g. auth.example.org. No site may use it, and it may not be the admin host name.', self::HOST],
+        'extra_domains.*.cookie_domain' => ['The domain: the sign-in host or a parent of it, e.g. example.org. Empty: the sign-in host\'s parent domain.', self::HOST],
         'email_domains' => ['E-mail domains whose accounts may sign in, or * for any account of the tenant. At least one.', ['minItems' => 1, 'items' => self::HOST]],
         'groups_claim' => ['The token claim with the user\'s groups: groups or roles.', ['enum' => ['groups', 'roles']]],
         'email_claim' => ['The token claim with the user\'s e-mail address.', ['enum' => ['email', 'preferred_username', 'upn']]],

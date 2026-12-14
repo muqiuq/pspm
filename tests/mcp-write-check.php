@@ -421,7 +421,7 @@ check(in_array('OPENS: site mcpw.pspm.test: Microsoft sign-in added as an altern
     && in_array('  access.signin.provider: (none) → MCPW staff', $f, true), 'the summary: the sign-in OPENS line; the provider by name: ' . json_encode($f));
 [$a, $f] = saved('update_site', ['site' => $sid, 'expected' => $a['updated_at'], 'changes' => ['access' => ['signin' => ['pass_token' => true, 'headers' => ['X-Forwarded-User', 'X-Forwarded-Access-Token']]]]], 'pass_token');
 check(in_array('Attention: Site mcpw.pspm.test passes the sign-in access token to the backend', $f, true), 'pass_token: an attention line');
-refused('add_site_hosts', ['site' => $sid, 'expected' => $a['updated_at'], 'hosts' => ['mcpw.other.test']], "outside the provider's cookie domain", 'add_site_hosts: a host outside the provider\'s cookie domain');
+refused('add_site_hosts', ['site' => $sid, 'expected' => $a['updated_at'], 'hosts' => ['mcpw.other.test']], 'mcpw.other.test is outside the cookie domain of provider', 'add_site_hosts: a host outside the provider\'s cookie domain');
 refused('delete_signin_provider', ['provider' => $pid, 'expected' => Signin::provider($pid)['updated_at']], 'Not saved: Still used by: mcpw.pspm.test', 'delete_signin_provider in use');
 refused('delete_backend', ['backend' => 'mcpw-app', 'expected' => Model::backend($bid)['updated_at']], 'Not saved: Still used by: mcpw.pspm.test', 'delete_backend in use');
 
@@ -578,6 +578,8 @@ $providerCases = [
     'client_id' => [['client_id' => '0000aaaa-11bb-22cc-33dd-999999ffffff'], 'client_id', '0000aaaa-11bb-22cc-33dd-999999ffffff'],
     'signin_host' => [['signin_host' => 'auth.mcpw-field.pspm.test'], 'signin_host', 'auth.mcpw-field.pspm.test'],
     'cookie_domain' => [['cookie_domain' => 'pspm.test'], 'cookie_domain', 'pspm.test'],
+    'extra_domains.*.signin_host' => [['extra_domains' => [['signin_host' => 'auth.mcpw-field.other.test']]], 'extra_domains.0.signin_host', 'auth.mcpw-field.other.test'],
+    'extra_domains.*.cookie_domain' => [['extra_domains' => [['signin_host' => 'auth.mcpw-field.other.test', 'cookie_domain' => 'other.test']]], 'extra_domains.0.cookie_domain', 'other.test'],
     'email_domains' => [['email_domains' => ['pspm.test', 'mcpw.pspm.test']], 'email_domains', ['pspm.test', 'mcpw.pspm.test']],
     'groups_claim' => [['groups_claim' => 'roles'], 'groups_claim', 'roles'],
     'email_claim' => [['email_claim' => 'upn'], 'email_claim', 'upn'],

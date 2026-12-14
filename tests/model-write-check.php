@@ -220,11 +220,26 @@ check($r['ok'] && $p1['session_hours'] === 12 && $p1['email_domains'] === ['pspm
 // a site that signs in only on a route, outside the cookie domain: caught at save time now (it used to wait for Ready to apply)
 $r = $unchanged(fn() => Model::updateSite('mw-ui.pspm.test', Model::site($uiSid)['updated_at'], ['hosts' => ['mw-ui.pspm.test', 'mw-ui.other.test'], 'access' => ['signin' => ['provider' => $pid]],
     'routes' => [['paths' => ['/'], 'overrides' => ['access' => ['signin' => 'required']]]]], false, $mcp), 'a route that signs in, a host outside the cookie domain');
-check(!$r['ok'] && ($r['errors']['access.signin.provider'] ?? '') === "mw-ui.other.test is outside the provider's cookie domain mw.pspm.test.", 'a route that signs in: every host must be inside the cookie domain');
+check(!$r['ok'] && ($r['errors']['access.signin.provider'] ?? '') === 'mw-ui.pspm.test, mw-ui.other.test are outside the cookie domain of provider MW staff (mw.pspm.test): add that domain to the provider under More domains (Sign-in).',
+    'a route that signs in: every host must be inside the cookie domain');
+// more domains: other.test gets its own sign-in host; the same site passes then; without them the stored form is as before
+$p2 = Signin::provider($pid);
+$r = Signin::updateProvider('MW staff', $p2['updated_at'], ['extra_domains' => [['signin_host' => 'auth.other.test']]], false, $mcp);
+$xcfg = json_dec(DB::val('SELECT config FROM oauth_providers WHERE id = ?', [$pid]));
+check($r['ok'] && $xcfg['extra_domains'] === [['signin_host' => 'auth.other.test', 'cookie_domain' => 'other.test']] && $audit('signin.update')['details']['fields'] === ['extra_domains'],
+    'updateProvider: one more domain, the cookie domain from the sign-in host');
+$r = Model::updateSite('mw-ui.pspm.test', Model::site($uiSid)['updated_at'], ['hosts' => ['ui.mw.pspm.test', 'mw-ui.other.test'], 'access' => ['signin' => ['provider' => $pid]],
+    'routes' => [['paths' => ['/'], 'overrides' => ['access' => ['signin' => 'required']]]]], true, $mcp);
+check($r['ok'], 'a site in both domains of the provider passes (dry run): ' . json_encode($r['errors'] ?? $r['error'] ?? null));
+$r = $unchanged(fn() => Model::updateSite('mw-ui.pspm.test', Model::site($uiSid)['updated_at'], ['hosts' => ['mw-ui.pspm.test', 'auth.other.test']], false, $mcp), 'a site on a more sign-in host');
+check(!$r['ok'] && str_contains(json_encode($r['errors'] ?? $r['error'] ?? ''), 'auth.other.test is the sign-in host of provider MW staff'), 'a site may not use a more sign-in host');
+$r = Signin::updateProvider('MW staff', Signin::provider($pid)['updated_at'], ['extra_domains' => []], false, $mcp);
+check($r['ok'] && !array_key_exists('extra_domains', json_dec(DB::val('SELECT config FROM oauth_providers WHERE id = ?', [$pid]))),
+    'updateProvider: without more domains the stored form has no extra_domains (as before)');
 $r = Model::updateSite('mw.pspm.test', Model::site($sid)['updated_at'], ['access' => ['signin' => ['mode' => 'alternative', 'provider' => $pid]]], false, $mcp);
 check($r['ok'], 'a site signs in at the provider');
 $r = $unchanged(fn() => Model::addSiteHosts('mw.pspm.test', Model::site($sid)['updated_at'], ['mw.other.test'], false, $mcp), 'addSiteHosts outside the cookie domain');
-check(!$r['ok'] && str_contains($r['errors']['access.signin.provider'] ?? '', 'outside the provider\'s cookie domain'), 'addSiteHosts: a host outside the provider\'s cookie domain is refused');
+check(!$r['ok'] && str_contains($r['errors']['access.signin.provider'] ?? '', 'mw.other.test is outside the cookie domain of provider MW staff'), 'addSiteHosts: a host outside the provider\'s cookie domain is refused');
 $r = $unchanged(fn() => Model::createSite(['hosts' => ['auth.mw.pspm.test']], 'mw-app', null, false, $mcp), 'createSite on a sign-in host');
 check(!$r['ok'] && ($r['errors']['hosts'] ?? '') === 'auth.mw.pspm.test is the sign-in host of provider MW staff.', 'a sign-in host cannot be a site\'s host name');
 $r = $unchanged(fn() => Signin::removeProvider('MW staff', Signin::provider($pid)['updated_at'], false, $mcp), 'removeProvider in use');

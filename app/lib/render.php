@@ -22,6 +22,8 @@ final class Renderer
     private array $providers = [];
     private array $providerHosts = [];
     private array $signinCerts = [];   // provider id → name of the certificate its sign-in host uses (null: pending)
+    private array $extraCerts = [];    // more sign-in hosts (Signin::domains): host → certificate name (null: pending)
+    private array $signinMaps = [];    // provider id → true: a site spans its domains, $host picks the sign-in host
     private array $providerToken = [];
 
     public const IDENTITY_HEADERS = ['X-Forwarded-User', 'X-Forwarded-Email', 'X-Forwarded-Groups',
@@ -118,6 +120,7 @@ final class Renderer
         $this->summary['providers'] = array_map(fn($p) => ['id' => $p['id'], 'slug' => Signin::slug($p['id']), 'name' => $p['name'],
             'port' => $p['port'], 'signin_host' => $p['signin_host'], 'tenant_id' => $p['tenant_id'],
             'cert' => ($admin['signin'] ?? null) === $p['id'] ? $admin['cert'] : ($this->signinCerts[$p['id']] ?? null),
+            'extra_hosts' => array_map(fn($d) => ['host' => $d['signin_host'], 'cert' => $this->extraCerts[$d['signin_host']] ?? null], $p['extra_domains'] ?? []),
             'sites' => array_values(array_unique($this->providerHosts[$p['id']] ?? []))], array_values($this->providers));
         $this->summary += ['sites' => $siteSummaries, 'admin' => $admin, 'webports' => array_values(array_unique($this->webports)),
             'pending_certs' => array_values($this->pendingCerts), 'acme_email' => $g['acme_email']];
@@ -565,7 +568,11 @@ final class Renderer
         if ($si['groups']) $q[] = 'allowed_groups=' . rawurlencode(implode(',', $si['groups']));
         if ($si['emails']) $q[] = 'allowed_emails=' . rawurlencode(implode(',', $si['emails']));
         if ($si['domains']) $q[] = 'allowed_email_domains=' . rawurlencode(implode(',', $si['domains']));
-        return "    set \$pspm_signin {$si['mode']};\n    set \$pspm_signin_host {$p['signin_host']};\n"
+        // the sign-in host of the site's domain; a site in several of the provider's domains picks it by $host
+        $hosts = array_values(array_unique(array_map(fn($h) => Signin::signinHostFor($p, $h) ?? $p['signin_host'], $s['hosts'])));
+        if (count($hosts) > 1) $this->signinMaps[$p['id']] = true;
+        $host = count($hosts) > 1 ? '$pspm_signin_host_' . Signin::slug($p['id']) : $hosts[0];
+        return "    set \$pspm_signin {$si['mode']};\n    set \$pspm_signin_host $host;\n"
              . '    set $pspm_signin_args "' . implode('&', $q) . "\";\n    set \$pspm_signin_nb401 " . ($si['nonbrowser_401'] ? '1' : '0') . ";\n";
     }
 
@@ -611,27 +618,39 @@ final class Renderer
     private function signinHosts(array $g): string
     {
         $o = "# Sign-in hosts (Microsoft sign-in through oauth2-proxy)\n";
-        $v6 = $this->facts['ipv6'];
         $shared = $this->sharedSignin($g);
         foreach ($this->providers as $p) {
-            $h = $p['signin_host'];
-            if ($shared && $shared['id'] === $p['id']) { $o .= "# $h is also the admin host name: served in conf/system.conf\n"; continue; }
-            $name = 'pspm-signin-' . Signin::slug($p['id']);
-            $cert = $this->certFor([$h], $name);
-            if (!$cert || !$cert['covers']) $this->pendingCerts[$name] = ['name' => $name, 'hosts' => [$h], 'site' => "sign-in {$p['name']}"];
-            $this->signinCerts[$p['id']] = $cert['name'] ?? null;
-            $o .= "server {\n    listen 80;\n" . ($v6 ? "    listen [::]:80;\n" : '') . "    server_name $h;\n" . $this->vars('', 'public', '404');
-            $o .= "    rewrite_by_lua_file lua/block.lua;\n" . $this->acmeLocation();
-            $o .= $cert ? "    location / {\n        return 301 https://\$host\$request_uri;\n    }\n}\n" : "    location / {\n        return 503;\n    }\n}\n";
-            if (!$cert) { $this->warnings[] = "Sign-in host $h waits for its certificate; sites that require sign-in answer 503 until then."; continue; }
-            $o .= "server {\n    listen 443 ssl;\n" . ($v6 ? "    listen [::]:443 ssl;\n" : '') . "    http2 on;\n    server_name $h;\n";
-            $o .= "    ssl_certificate {$cert['fullchain']};\n    ssl_certificate_key {$cert['key']};\n    include static/tls-{$g['tls_profile']}.conf;\n";
-            $o .= $this->vars('', 'public', '404') . "    rewrite_by_lua_file lua/block.lua;\n";
-            $o .= "    add_header Strict-Transport-Security \"max-age=31536000\" always;\n";
-            $o .= $this->oauth2Location($p);
-            $o .= "    location = / {\n        " . ($p['start_url'] !== '' ? "return 302 \"{$p['start_url']}\";" : 'return 404;') . "\n    }\n";
-            $o .= "    location / {\n        return 404;\n    }\n}\n";
+            if (isset($this->signinMaps[$p['id']])) {
+                $o .= "map \$host \$pspm_signin_host_" . Signin::slug($p['id']) . " {\n    hostnames;\n    default {$p['signin_host']};\n";
+                foreach (Signin::domains($p) as $d) $o .= "    .{$d['cookie_domain']} {$d['signin_host']};\n";
+                $o .= "}\n";
+            }
+            foreach (Signin::domains($p) as $i => $d) $o .= $this->signinServer($g, $p, $d['signin_host'], $i > 0, $shared);
         }
+        return $o;
+    }
+
+    /** The servers of one sign-in host: port 80 to HTTPS, port 443 /oauth2/ to the provider's oauth2-proxy. */
+    private function signinServer(array $g, array $p, string $h, bool $extra, ?array $shared): string
+    {
+        $o = '';
+        $v6 = $this->facts['ipv6'];
+        if (!$extra && $shared && $shared['id'] === $p['id']) return "# $h is also the admin host name: served in conf/system.conf\n";
+        $name = 'pspm-signin-' . Signin::slug($p['id']) . ($extra ? "-$h" : '');
+        $cert = $this->certFor([$h], $name);
+        if (!$cert || !$cert['covers']) $this->pendingCerts[$name] = ['name' => $name, 'hosts' => [$h], 'site' => "sign-in {$p['name']}"];
+        if ($extra) $this->extraCerts[$h] = $cert['name'] ?? null; else $this->signinCerts[$p['id']] = $cert['name'] ?? null;
+        $o .= "server {\n    listen 80;\n" . ($v6 ? "    listen [::]:80;\n" : '') . "    server_name $h;\n" . $this->vars('', 'public', '404');
+        $o .= "    rewrite_by_lua_file lua/block.lua;\n" . $this->acmeLocation();
+        $o .= $cert ? "    location / {\n        return 301 https://\$host\$request_uri;\n    }\n}\n" : "    location / {\n        return 503;\n    }\n}\n";
+        if (!$cert) { $this->warnings[] = "Sign-in host $h waits for its certificate; sites that require sign-in answer 503 until then."; return $o; }
+        $o .= "server {\n    listen 443 ssl;\n" . ($v6 ? "    listen [::]:443 ssl;\n" : '') . "    http2 on;\n    server_name $h;\n";
+        $o .= "    ssl_certificate {$cert['fullchain']};\n    ssl_certificate_key {$cert['key']};\n    include static/tls-{$g['tls_profile']}.conf;\n";
+        $o .= $this->vars('', 'public', '404') . "    rewrite_by_lua_file lua/block.lua;\n";
+        $o .= "    add_header Strict-Transport-Security \"max-age=31536000\" always;\n";
+        $o .= $this->oauth2Location($p);
+        $o .= "    location = / {\n        " . ($p['start_url'] !== '' ? "return 302 \"{$p['start_url']}\";" : 'return 404;') . "\n    }\n";
+        $o .= "    location / {\n        return 404;\n    }\n}\n";
         return $o;
     }
 

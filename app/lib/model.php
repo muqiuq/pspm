@@ -85,15 +85,13 @@ final class Model
             $p = $prov[$si['provider']] ?? null;
             // a route that signs in without any provider chosen is refused at the route already
             if (!$p && ($si['mode'] !== 'none' || $si['provider'] !== '')) $e['access.signin.provider'] = 'Choose a sign-in provider (Sign-in page).';
-            elseif ($p) foreach ($s['hosts'] as $h) {
-                if (!Signin::under($h, $p['cookie_domain'])) $e['access.signin.provider'] = "$h is outside the provider's cookie domain {$p['cookie_domain']}.";
-            }
+            elseif ($p && ($x = Signin::outside($p, $s['hosts']))) $e['access.signin.provider'] = $x;
         }
         if ($taken = self::hostConflicts($s['hosts'], $id)) $e['hosts'] ??= 'Host name already used by another site: ' . implode(', ', $taken);
         $admin = Settings::global()['admin_host'];
         if ($admin !== '' && in_array($admin, $s['hosts'], true)) $e['hosts'] ??= "$admin is the admin host name.";
         foreach ($prov as $p) {
-            if (in_array($p['signin_host'], $s['hosts'], true)) $e['hosts'] ??= "{$p['signin_host']} is the sign-in host of provider {$p['name']}.";
+            foreach (array_intersect(Signin::signinHosts($p), $s['hosts']) as $h) $e['hosts'] ??= "$h is the sign-in host of provider {$p['name']}.";
         }
         return [$s, $e];
     }
@@ -274,7 +272,7 @@ final class Model
         'global' => ['admin_host', 'admin_access', 'lan_ranges'],
         'site' => ['hosts', 'enabled', 'access', 'routes', 'client_certs', 'listeners', 'port80'],
         'backend' => [],
-        'provider' => ['signin_host', 'tenant_id', 'client_id', 'port', 'cookie_domain', 'email_domains', 'groups_claim', 'email_claim'],
+        'provider' => ['signin_host', 'tenant_id', 'client_id', 'port', 'cookie_domain', 'extra_domains', 'email_domains', 'groups_claim', 'email_claim'],
         'ca' => ['*'],
     ];
 
@@ -346,9 +344,12 @@ final class Model
             $np = ['id' => $p['id']] + $np;
             $note('provider', "sign-in provider {$np['name']}", $p, $np);
             $providers[$np['id']] = $np;
-            // the admin host name may equal one sign-in host (rendered as one server); two providers may not share one
-            if (isset($hostSeen[$np['signin_host']])) $errors[] = "Sign-in host {$np['signin_host']} is used by two providers.";
-            $hostSeen[$np['signin_host']] = true;
+            // the admin host name may equal one first sign-in host (rendered as one server); two providers may not share one
+            foreach (Signin::signinHosts($np) as $i => $h) {
+                if (isset($hostSeen[$h])) $errors[] = "Sign-in host $h is used by two providers.";
+                if ($i > 0 && $h === $g['admin_host']) $errors[] = "Sign-in provider {$np['name']}: $h is the admin host name; only the first sign-in host may be.";
+                $hostSeen[$h] = true;
+            }
             $out['providers'][] = $np;
         }
         $hostSeen = array_filter($hostSeen, fn($k) => $k !== '', ARRAY_FILTER_USE_KEY);
@@ -368,9 +369,7 @@ final class Model
             if ($usesSignin) {
                 $p = $providers[$si['provider']] ?? null;
                 if (!$p) $errors[] = "Site $name: its sign-in provider does not exist.";
-                else foreach ($ns['hosts'] as $h) {
-                    if (!Signin::under($h, $p['cookie_domain'])) $errors[] = "Site $name: $h is outside the cookie domain {$p['cookie_domain']} of provider {$p['name']}.";
-                }
+                elseif ($x = Signin::outside($p, $ns['hosts'])) $errors[] = "Site $name: $x";
             }
             foreach ($ns['hosts'] as $h) {
                 if (isset($hostSeen[$h])) $errors[] = "Host $h is in two sites (or is a sign-in host).";
@@ -487,7 +486,7 @@ final class Model
                 return [Validate::backend(['name' => 'shape', 'servers' => [['addr' => '203.0.113.5:80']]])[0]];
             case 'signin_provider':
                 [$p] = Signin::validate(['name' => 'Shape', 'tenant_id' => $id, 'client_id' => $id, 'signin_host' => 'auth.shape.pspm.test',
-                    'email_domains' => ['shape.pspm.test']]);
+                    'email_domains' => ['shape.pspm.test'], 'extra_domains' => [['signin_host' => 'auth.shape2.pspm.test', 'cookie_domain' => 'shape2.pspm.test']]]);
                 return [array_diff_key($p, ['type' => 1, 'port' => 1])];
             case 'proxy_settings':
                 return [array_intersect_key(Validate::global(Settings::GLOBAL_DEFAULTS)[0], array_flip(Settings::MCP_WRITABLE))];

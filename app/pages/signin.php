@@ -13,7 +13,7 @@ if (is_post()) {
     if ($a === 'save') {
         $id = Validate::uuid(post('id')) ?? null;
         $in = ['name' => post('name'), 'tenant_id' => post('tenant_id'), 'client_id' => post('client_id'), 'signin_host' => post('signin_host'),
-            'cookie_domain' => post('cookie_domain'), 'email_domains' => preg_split('/[\s,]+/', trim((string)post('email_domains')), -1, PREG_SPLIT_NO_EMPTY) ?: [],
+            'cookie_domain' => post('cookie_domain'), 'extra_domains' => Signin::parseExtra((string)post('extra_domains')), 'email_domains' => preg_split('/[\s,]+/', trim((string)post('email_domains')), -1, PREG_SPLIT_NO_EMPTY) ?: [],
             'groups_claim' => post('groups_claim'), 'email_claim' => post('email_claim'), 'session_hours' => post('session_hours'),
             'recheck_minutes' => post('recheck_minutes'), 'start_url' => post('start_url'), 'port' => 0];
         [$p, $errors] = Signin::validate($in);
@@ -50,6 +50,7 @@ page_start('Sign-in', '/signin');
       <div class="d-flex justify-content-between"><strong><?= h($p['name']) ?></strong>
         <span><?= $ready === true ? badge('green', 'running') : badge($users ? 'red' : 'grey', 'not running', 'The container answers /ready once applied and the identity provider is reachable') ?></span></div>
       <div>Sign-in host <code><?= h($p['signin_host']) ?></code> · cookie domain <code>.<?= h($p['cookie_domain']) ?></code> · port <?= h($p['port']) ?></div>
+      <?php foreach ($p['extra_domains'] as $d): ?><div>Sign-in host <code><?= h($d['signin_host']) ?></code> · cookie domain <code>.<?= h($d['cookie_domain']) ?></code></div><?php endforeach; ?>
       <div>Tenant <code><?= h($p['tenant_id']) ?></code> · client <code><?= h($p['client_id']) ?></code></div>
       <?php if (!$p['has_secret']): ?><div class="text-danger"><?= badge('red', 'Client secret missing') ?> Created without one (through MCP).
         <a href="/signin?id=<?= h($p['id']) ?>">Enter the client secret</a>; Ready to apply waits until then.</div><?php endif; ?>
@@ -57,7 +58,9 @@ page_start('Sign-in', '/signin');
       <div>Used by: <?= h(implode(', ', $users) ?: 'no site yet') ?></div>
       <div class="mt-1">
         <a class="btn btn-sm btn-outline-secondary" href="/signin?id=<?= h($p['id']) ?>">Edit</a>
-        <a class="btn btn-sm btn-outline-secondary" href="https://<?= h($p['signin_host']) ?>/oauth2/start?rd=https%3A%2F%2F<?= h($p['signin_host']) ?>%2F" target="_blank" rel="noopener">Test sign-in</a>
+        <?php foreach (Signin::signinHosts($p) as $i => $sh): ?>
+        <a class="btn btn-sm btn-outline-secondary" href="https://<?= h($sh) ?>/oauth2/start?rd=https%3A%2F%2F<?= h($sh) ?>%2F" target="_blank" rel="noopener">Test sign-in<?= $p['extra_domains'] ? ' ' . h($sh) : '' ?></a>
+        <?php endforeach; ?>
         <?php if ($fresh): ?>
         <?= post_button('/signin', 'End all sessions', ['action' => 'rotate', 'id' => $p['id']], 'btn-outline-secondary btn-sm', 'Rotate the cookie secret? Everyone signs in again after the next apply.') ?>
         <?= post_button('/signin', 'Delete', ['action' => 'delete', 'id' => $p['id'], 'updated_at' => $p['updated_at']], 'btn-outline-danger btn-sm', "Delete provider {$p['name']}?") ?>
@@ -70,7 +73,7 @@ page_start('Sign-in', '/signin');
 <div class="col-xl-6">
   <?php if (!$fresh): ?>
     <a class="btn btn-outline-primary" href="/reauth?next=<?= h(rawurlencode('/signin' . ($editId ? "?id=$editId" : ''))) ?>">Confirm it is you to add or change providers</a>
-  <?php else: $f = $form ?? ['name' => '', 'tenant_id' => '', 'client_id' => '', 'signin_host' => '', 'cookie_domain' => '', 'email_domains' => [],
+  <?php else: $f = $form ?? ['name' => '', 'tenant_id' => '', 'client_id' => '', 'signin_host' => '', 'cookie_domain' => '', 'extra_domains' => [], 'email_domains' => [],
       'groups_claim' => 'groups', 'email_claim' => 'email', 'session_hours' => 24, 'recheck_minutes' => 60, 'start_url' => '']; ?>
     <h2 class="h6"><?= !empty($f['id']) ? 'Edit ' . h($f['name']) : 'Add a provider' ?></h2>
     <form method="post" class="card card-body" autocomplete="off"><?= csrf_field() ?><input type="hidden" name="action" value="save"><input type="hidden" name="id" value="<?= h($f['id'] ?? '') ?>">
@@ -82,7 +85,11 @@ page_start('Sign-in', '/signin');
       <?= f_text('client_secret', 'Client secret' . ($missing ? ' (missing: enter it)' : (!empty($f['id']) ? ' (empty: keep the current one)' : '')), '', $errors,
           'Stored encrypted; never shown again.' . ($missing ? ' Enter it and save; the other fields stay as they are.' : ''), 'password', '', ['autocomplete' => 'new-password']) ?>
       <div class="row"><div class="col-md-6"><?= f_text('signin_host', 'Sign-in host name', $f['signin_host'], $errors, 'e.g. auth.example.ch; its DNS must point here') ?></div>
-        <div class="col-md-6"><?= f_text('cookie_domain', 'Cookie domain', $f['cookie_domain'], $errors, 'Empty: the parent of the sign-in host. Every site using this provider must be inside it.') ?></div></div>
+        <div class="col-md-6"><?= f_text('cookie_domain', 'Cookie domain', $f['cookie_domain'], $errors, 'Empty: the parent of the sign-in host. Every site using this provider must be inside it, or inside one of the more domains.') ?></div></div>
+      <?= f_area('extra_domains', 'More domains (optional)', Signin::formatExtra($f['extra_domains'] ?? []), $errors,
+          'For sites in another domain, e.g. a second company domain of the same tenant. One per line: the sign-in host, then optionally the cookie domain '
+          . '(empty: the parent of the sign-in host), e.g. auth.example.org example.org. Each sign-in host needs DNS to this box and its redirect URI '
+          . 'https://<sign-in host>/oauth2/callback in the same app registration. Users sign in once per domain.', 2) ?>
       <?= f_text('email_domains', 'Accepted e-mail domains', implode(' ', (array)$f['email_domains']), $errors, 'Space separated, e.g. example.ch; * accepts every account of the tenant.') ?>
       <div class="row">
         <div class="col-md-6"><?= f_select('groups_claim', 'Groups claim', $f['groups_claim'], ['groups' => 'groups (group object IDs)', 'roles' => 'roles (app roles)']) ?></div>

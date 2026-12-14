@@ -6,6 +6,7 @@
 // "strip": printer.example.ch passes /site1/, /site2/ and /site3/ to an application at / (without the prefix);
 // the site is protected (LAN only), /site1/ /site2/ and /other/ are public, /site3/ keeps the site's access.
 // "challenge": printer.example.ch and app.example.ch with the browser challenge, in front of the echo backend.
+// "domains": the provider has a second domain (example.org); printer.example.ch also answers as printer.example.org and requires sign-in.
 declare(strict_types=1);
 putenv('PSPM_ETC=/nonexistent');
 require __DIR__ . '/../app/lib/bootstrap.php';
@@ -72,6 +73,25 @@ if (($argv[2] ?? '') === 'challenge') {
             $s['proxy']['backend'] = $echo;
             $s['routes'][] = $route('rmem', '/members/', ['signin' => 'required']);
         }
+    }
+    unset($s);
+}
+if (($argv[2] ?? '') === 'domains') {
+    // one provider for two domains: example.org gets its own sign-in host; printer.example.ch (plain HTTP,
+    // in front of the echo backend) also answers as printer.example.org and requires sign-in on both
+    $echo = '33333333-3333-4333-8333-333333333333';
+    $doc['backends'][] = ['id' => $echo, 'name' => 'echo', 'protocol' => 'http', 'tls_verify' => 'off', 'tls_name' => '', 'custom_ca' => '', 'keepalive' => 4,
+        'servers' => [['addr' => '127.0.0.1:8097', 'weight' => 1, 'backup' => false, 'max_fails' => 1, 'fail_timeout' => 10]]];
+    $doc['providers'][0]['extra_domains'] = [['signin_host' => 'auth.example.org', 'cookie_domain' => 'example.org']];
+    $name = 'pspm-signin-' . Signin::slug($doc['providers'][0]['id']) . '-auth.example.org';
+    $facts['certs'][] = ['name' => $name, 'fullchain' => "/etc/letsencrypt/live/$name/fullchain.pem", 'key' => "/etc/letsencrypt/live/$name/privkey.pem",
+        'sans' => ['auth.example.org'], 'not_after' => '2099-01-01T00:00:00Z'];
+    foreach ($doc['sites'] as &$s) {
+        if ($s['hosts'][0] !== 'printer.example.ch') continue;
+        $s['hosts'][] = 'printer.example.org';
+        $s['access']['conditions'] = ['public'];
+        $s['access']['signin'] = ['mode' => 'required', 'provider' => $doc['providers'][0]['id']] + $s['access']['signin'];
+        $s['proxy']['backend'] = $echo;
     }
     unset($s);
 }

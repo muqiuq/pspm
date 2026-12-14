@@ -1247,13 +1247,14 @@ final class McpRead
                 . 'secret), whether the container runs, which sites sign in with them, and updated_at, which a change or delete passes as expected.',
             'group' => 'admin', 'kind' => 'read', 'role' => 'admin', 'page' => '/signin',
             'input' => ['type' => 'object', 'properties' => self::paging()],
-            'output' => 'providers [{id, name, type, tenant_id, client_id, signin_host, cookie_domain, email_domains, groups_claim, email_claim, session_hours, '
+            'output' => 'providers [{id, name, type, tenant_id, client_id, signin_host, cookie_domain, extra_domains [{signin_host, cookie_domain}], email_domains, '
+                . 'groups_claim, email_claim, session_hours, '
                 . 'recheck_minutes, start_url, port, client_secret_set, running (null: unknown), used_by (site host names), live (in the live revision), '
                 . 'updated_at (pass it as expected), changed_by, changed_at, link}] and next_cursor.',
             'example_call' => [],
             'example_answer' => ['providers' => [['id' => '6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d', 'name' => 'Staff', 'type' => 'entra',
                 'tenant_id' => '0000aaaa-11bb-22cc-33dd-444444eeeeee', 'client_id' => '5555ffff-66aa-77bb-88cc-999999dddddd', 'signin_host' => 'auth.example.test',
-                'cookie_domain' => 'example.test', 'email_domains' => ['example.test'], 'groups_claim' => 'groups', 'email_claim' => 'email', 'session_hours' => 24,
+                'cookie_domain' => 'example.test', 'extra_domains' => [], 'email_domains' => ['example.test'], 'groups_claim' => 'groups', 'email_claim' => 'email', 'session_hours' => 24,
                 'recheck_minutes' => 60, 'start_url' => '', 'port' => 4181, 'client_secret_set' => true, 'running' => true, 'used_by' => ['app.example.test'],
                 'live' => true, 'updated_at' => '2026-11-21 11:30:00.5521+00', 'changed_by' => 'alice', 'changed_at' => '2026-11-21T11:30:00Z',
                 'link' => '/signin?id=6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d']], 'next_cursor' => null],
@@ -1265,7 +1266,7 @@ final class McpRead
                 $live = self::byKey(self::liveDoc(), 'providers');
                 [$items, $next] = self::byOffset("SELECT id, name, config, coalesce(client_secret_enc, '') <> '' AS client_secret_set, updated_at, updated_by
                     FROM oauth_providers ORDER BY name", [], $a, function ($r) use ($users, $live) {
-                        $c = self::withoutSecrets(json_dec($r['config']) ?? []);
+                        $c = self::withoutSecrets(json_dec($r['config']) ?? []) + ['extra_domains' => []];
                         return ['id' => $r['id'], 'name' => $r['name']] + $c + ['client_secret_set' => $r['client_secret_set'],
                             'running' => Signin::ready((int)($c['port'] ?? 0)), 'used_by' => $users[$r['id']] ?? [], 'live' => isset($live[$r['id']]),
                             'updated_at' => $r['updated_at'], 'changed_by' => $r['updated_by'], 'changed_at' => self::iso($r['updated_at']), 'link' => '/signin?id=' . $r['id']];

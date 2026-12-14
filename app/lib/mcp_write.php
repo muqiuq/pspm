@@ -676,8 +676,9 @@ final class McpWrite
                 if ($o['custom_ca'] !== '') $l[] = 'custom CA: ' . self::value('custom_ca', $o['custom_ca'], $doc);
                 return $l;
             case 'signin_provider':
-                return ["tenant: {$o['tenant_id']}, client: {$o['client_id']}", "sign-in host: {$o['signin_host']}, cookie domain: {$o['cookie_domain']}, port: {$o['port']}",
-                    'e-mail domains: ' . implode(', ', $o['email_domains']), "session: {$o['session_hours']} h, checked again every {$o['recheck_minutes']} min"];
+                $l = ["tenant: {$o['tenant_id']}, client: {$o['client_id']}", "sign-in host: {$o['signin_host']}, cookie domain: {$o['cookie_domain']}, port: {$o['port']}"];
+                foreach ($o['extra_domains'] ?? [] as $d) $l[] = "sign-in host: {$d['signin_host']}, cookie domain: {$d['cookie_domain']}";
+                return [...$l, 'e-mail domains: ' . implode(', ', $o['email_domains']), "session: {$o['session_hours']} h, checked again every {$o['recheck_minutes']} min"];
         }
         return [];
     }
@@ -688,7 +689,8 @@ final class McpWrite
             'site' => ['hosts: ' . implode(', ', (array)$o['hosts']), 'backend: ' . self::backendText((string)($o['proxy']['backend'] ?? ''), $doc),
                 ...array_map(fn($r) => 'route ' . self::routeText($r, $doc), (array)($o['routes'] ?? []))],
             'backend' => ['servers: ' . self::value('servers', (array)$o['servers'], $doc)],
-            'signin_provider' => ["sign-in host: {$o['signin_host']}", "tenant: {$o['tenant_id']}, client: {$o['client_id']}"],
+            'signin_provider' => ['sign-in host: ' . implode(', ', array_merge([$o['signin_host']], array_column($o['extra_domains'] ?? [], 'signin_host'))),
+                "tenant: {$o['tenant_id']}, client: {$o['client_id']}"],
             default => [],
         };
         $l[] = 'The audit log keeps its configuration, so it can be created again.';

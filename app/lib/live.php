@@ -233,6 +233,7 @@ final class Live
             foreach ($sum['providers'] ?? [] as $p) {
                 $c = $p['cert'] ?? null;   // releases before this field: by the names the certificate covers
                 if ($c === $name || ($c === null && Renderer::sanCovers($i['sans'], $p['signin_host']))) $used[] = 'sign-in host ' . $p['signin_host'];
+                foreach ($p['extra_hosts'] ?? [] as $x) if (($x['cert'] ?? null) === $name) $used[] = 'sign-in host ' . $x['host'];
             }
             [$lvl, $txt] = $state($i['not_after'], 25, 7);   // certbot renews 30 days before the end
             if ($lvl === 'amber') $txt .= ' (renewal is overdue)';

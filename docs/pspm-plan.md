@@ -1159,10 +1159,23 @@ never depends on an external provider.
   and a route that proxies it) is public with sign-in *none*, also on a site that requires
   sign-in; otherwise Let's Encrypt gets 401 and the certificate cannot be renewed.
 
-- **One provider is one app registration** in Entra, one sign-in
-  host, and one cookie domain: the common parent of the sign-in host and every site that
-  uses the provider (e.g. `.example.com`). A site outside that domain needs a second
-  provider (the same Entra app with a second redirect URI, another sign-in host). Validation enforces this (§7.6).
+- **One provider is one app registration** in Entra, with one or more domains. Each
+  domain is a sign-in host and a cookie domain, the common parent of the sign-in host and
+  of the sites in that domain (e.g. `.example.com`). The first domain is `signin_host` and
+  `cookie_domain`; more are in `extra_domains` (left out of the stored form while empty, so
+  a provider with one domain is stored as before). A browser sends a cookie only within its
+  domain, so every domain needs its own sign-in host, and its
+  `https://<sign-in host>/oauth2/callback` is one more redirect URI of the same app
+  registration. Users sign in once per domain. Every host name of a site that signs in lies
+  in one of its provider's cookie domains; no cookie domain lies inside another one of the
+  same provider; only the first sign-in host may be the admin host name. Validation enforces
+  this (§7.6).
+  - **Rendering with several domains:** oauth2-proxy gets every cookie domain and a
+    relative `redirect_url` (`/oauth2/callback`: Microsoft returns to the sign-in host the
+    sign-in started on); every sign-in host gets its own nginx server and certificate
+    (`pspm-signin-<slug>-<host>`). A site in one domain gets that domain's sign-in host; a
+    site whose host names span domains gets `map $host $pspm_signin_host_<slug>`. One
+    domain renders exactly as before (an absolute `redirect_url`).
 - **Static configuration.** Providers and site sign-in settings go through revisions and
   `install.sh`. The widening changes among them are marked red in the review (§6.3
   step 3).
