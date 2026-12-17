@@ -14,3 +14,14 @@ All of these run on the server as root and need only the database.
 | The firewall locks something out | `sudo /opt/pspm/install.sh firewall off` |
 
 There are no OTP recovery codes: a lost authenticator is always reset with the script. Each script run is recorded in the audit log.
+
+## Moving TLS certificates
+
+Use `sudo /opt/pspm/scripts/export.sh --with-tls -o backup.json` to include the active
+`pspm-*` certificate chains, private keys and `never-block` file. Keep the passphrase
+separate from the backup.
+
+Restore with `sudo /opt/pspm/scripts/import.sh backup.json`. The destination keeps its
+own renewal hooks and account. Check `sudo certbot certificates` after restoration
+and run `sudo certbot renew --dry-run` when DNS points to this box. Manage certificates
+with other names separately.

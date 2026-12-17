@@ -12,6 +12,9 @@ for h in cert.pspm.test sso.pspm.test auth.pspm.test; do
     cp "$d/cert.pem" "$d/fullchain.pem"
 done
 pp setup || exit 1
+if runuser -u pspm -- test ! -r /etc/pspm/db-admin.env && grep -qx POSTGRES_USER=pspm_runtime /etc/pspm/db.env; then
+    ok "separate runtime role and root-only owner credentials"
+else bad "database role separation"; fi
 /opt/pspm/install.sh apply --yes > /root/apply-e2e.out 2>&1; echo "apply exit $?"
 grep -E "OPENS|✓|!|✗|Result" /root/apply-e2e.out | grep -v "^    [+@ -]"
 docker ps --format '{{.Names}} {{.Status}}' | grep -E "oauth|redis" && ok "sign-in containers run" || bad "sign-in containers"
@@ -201,6 +204,9 @@ loc=$(curl -sk -o /dev/null -w '%{http_code} %{redirect_url}' --resolve auth.psp
 c=$(ui 127.0.0.1); [[ $c == 303 ]] && ok "admin UI after the link, same address: $c (to its sign-in page)" || bad "admin UI after the link: $c"
 c=$(curl -sk -o /dev/null -w '%{http_code}' --resolve cert.pspm.test:443:127.0.0.1 "https://cert.pspm.test/.pspm/access/$tok")
 [[ $c != 303 ]] && ok "the admin link does not work on a site host: $c" || bad "admin link on a site host: $c"
+if [[ -n $tok ]] && grep -qF '/.pspm/access/redacted' /var/log/nginx/access.log && grep -qF '/.pspm/access/redacted' /var/log/nginx/pspm-security.log && ! grep -Fq -- "$tok" /var/log/nginx/{access,pspm-security}.log; then
+    ok "both nginx logs redact the redeemed access link"
+else bad "access link redaction"; fi
 pp adminrevoke >/dev/null
 c=$(ui 127.0.0.1); [[ $c == 403 ]] && ok "revoked: the admin UI refuses that address again: $c" || bad "admin UI after revoking the link: $c"
 # a release in which two servers answer one name is refused (nginx -t only warns)

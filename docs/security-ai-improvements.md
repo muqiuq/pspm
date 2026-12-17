@@ -88,7 +88,7 @@ security log ──▶ nginx, every request
                      ▼
               3. verifier model: independent second opinion
                  both say block ──────────────────────────▶ guards ─▶ block
-                 they disagree  ─▶ finding with both reasons and a reaction deadline
+                 they disagree  ─▶ finding with both reasons for operator review
                      │
                      ▼
               4. AI log: every call of steps 1–3, with its results
@@ -205,7 +205,7 @@ The model prompts also get these changes:
     influenced by it.
   - PSPM blocks only if both say *block* and both reach the confidence threshold.
   - If they disagree, there's no automatic block. It becomes a finding showing both
-    reasons, with the normal reaction deadline.
+    reasons and requiring an explicit decision.
 - **Use two different model families**, for example a fast, cheap main model and a
   stronger verifier. Their mistakes then overlap less, and an injection has to get past
   the check and fool both.
@@ -216,7 +216,7 @@ The model prompts also get these changes:
   are cheaper, but it is influenced by the first answer.
 - *Built:* the independent mode. A disagreement, or no answer from the verifier, becomes a
   finding *AI models disagree on a block* (Security → Behaviour) with both verdicts, an
-  e-mail, and the reaction deadline. The verifier's instructions add that a block shuts
+  e-mail, and no automatic deadline. The verifier's instructions add that a block shuts
   out real users.
 
 ## 4. Models in Settings: one field group each

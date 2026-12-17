@@ -58,6 +58,13 @@ if ($step === 'seed') {
     if ($err) throw new RuntimeException($err);
     [$rid, $errs] = Revisions::commit('seed: a public route');
     if ($errs) throw new RuntimeException(implode('; ', $errs));
+    if (DB::schemaVersion() === 9) {
+        [$id, $token] = Access::createLink($sid, 'previous clearance', 3600, null, 1, '/');
+        if (!Access::useLink('up.pspm.test', $token, '203.0.113.92')[0]) throw new RuntimeException('Cannot seed clearance');
+        $before['clearance'] = $id;
+        DB::q("INSERT INTO risk_findings (actor_type, actor, pattern, class, risk, authorised, status, deadline)
+               VALUES ('ip', '203.0.113.93/32', 'ai_disputed', 'risky', 95, false, 'open', now() - interval '1 hour')");
+    }
     [, $before['link']] = Access::createLink($sid, 'upgrade visitor', 86400, null, 1, '/');
     PKI::setScope($r['cert']['id'], [$sid]);
     $before['otp_secret'] = Totp::newSecret();
@@ -75,7 +82,8 @@ if ($step === 'seed') {
     $before = json_decode(file_get_contents('/var/lib/pspm/tmp/upgrade-state.json'), true);
     $failures = 0;
     $ok = function (bool $c, string $what) use (&$failures): void { if (!$c) $failures++; echo ($c ? 'ok   ' : 'FAIL ') . $what . "\n"; };
-    $ok((int)DB::val('SELECT max(version) FROM schema_migrations') >= 9, 'migration 0009 is applied (schema ' . DB::val('SELECT max(version) FROM schema_migrations') . ')');
+    $ok(DB::val('SELECT current_user') === 'pspm_runtime' && !is_readable('/etc/pspm/db-admin.env'), 'web user no longer owns PostgreSQL or reads the owner credentials');
+    $ok((int)DB::val('SELECT max(version) FROM schema_migrations') >= 10, 'migration 0010 is applied (schema ' . DB::val('SELECT max(version) FROM schema_migrations') . ')');
     $ok(DB::val("SELECT 1 FROM information_schema.columns WHERE table_name = 'blocks' AND column_name = 'firewall_until'") !== null
         && DB::val("SELECT 1 FROM information_schema.tables WHERE table_name = 'trap_shadow_hits'") !== null, 'the new columns and tables exist');
     $bad = [];
@@ -95,13 +103,21 @@ if ($step === 'seed') {
     $ok(($d['req'] ?? 0) >= 1 && ($d['xs_req'] ?? -1) === 0 && ($d['denied'] ?? 0) >= 1, 'an old security-log line (no shape fields) ingests with shape none: counted as a request, never as cross-site');
     $b = DB::one("SELECT firewall_until, nginx_hits, nginx_attack_hits, expires_at > now() + interval '6 days' AS long FROM blocks WHERE ip = '203.0.113.62/32'");
     $ok($b && $b['firewall_until'] === $before['fw_until'] && (int)$b['nginx_hits'] === 0 && $b['long'], 'a block from before keeps its expiry: the same firewall expiry, the counters at zero');
-    $ok((string)DB::val("SELECT status FROM risk_findings WHERE actor = '203.0.113.60/32'") === 'open', 'the open finding is still open (its deadline is ahead)');
+    $ok((string)DB::val("SELECT status FROM risk_findings WHERE actor = '203.0.113.60/32'") === 'open', 'an existing finding stays open while decisions are paused');
     $ok((int)DB::val("SELECT count(*) FROM ai_verdicts WHERE model = 'seed-model'") === 3, 'the verdicts from before are kept');
     $ok((int)(Settings::get('trust', [])['authorised_days'] ?? 7) === $before['trust_days'], 'existing trust duration retained');
     $_COOKIE[Auth::COOKIE] = $before['session'];
     Auth::refresh();
     $ok(Auth::full() && (int)Auth::user()['totp_last_step'] === $before['used_step']
         && Auth::verifyOtp(Totp::code($before['otp_secret'], intdiv(time(), 30))), 'existing session, enrolled authenticator and replay counter survive the update');
+    if (isset($before['clearance'])) {
+        $ok(Blocks::trustLevel('203.0.113.92') === 'scoped'
+            && !DB::val("SELECT 1 FROM trusted_ips WHERE ip = '203.0.113.92/32'"), 'live clearance survives without the legacy link trust row');
+        Access::revokeLink($before['clearance']);
+        $ok(Blocks::trustLevel('203.0.113.92') === null, 'revoking the old link ends its exemption');
+        $ok(!Blocks::isBlocked('203.0.113.93/32') && (bool)DB::val("SELECT 1 FROM risk_findings WHERE actor = '203.0.113.93/32'
+            AND status = 'open' AND deadline IS NULL"), 'overdue legacy dispute waits for human review');
+    }
     $ok(Access::useLink('up.pspm.test', $before['link'], '203.0.113.90')[0]
         && !Access::useLink('up.pspm.test', $before['link'], '203.0.113.91')[0], 'pre-upgrade one-use link grants once');
     $check = AI::model('check');

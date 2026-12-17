@@ -29,7 +29,11 @@ final class Access
 
     public static function unblock(string $cidr): int
     {
-        return DB::q('DELETE FROM blocks WHERE ip <<= ?::cidr OR ip >>= ?::cidr', [$cidr, $cidr])->rowCount();
+        return DB::tx(function () use ($cidr) {
+            DB::val('SELECT pg_advisory_xact_lock(424242)'); // serialise with ingest
+            Blocks::release($cidr);
+            return DB::q('DELETE FROM blocks WHERE ip <<= ?::cidr OR ip >>= ?::cidr', [$cidr, $cidr])->rowCount();
+        });
     }
 
     // ---- access links (one site each, plan §11.1)
@@ -60,7 +64,7 @@ final class Access
             DB::q('DELETE FROM cleared_ips WHERE link_id = ?', [$id]);
         });
         Audit::log('link.revoke', "link:$id");
-        State::publish('cleared');
+        State::publish('cleared', 'trusted');
     }
 
     /**
@@ -82,22 +86,11 @@ final class Access
                     OR (target = 'site' AND EXISTS (SELECT 1 FROM site_hosts h WHERE h.site_id = l.site_id AND h.host = ?)))
                 RETURNING l.*", [hash('sha256', $token), $adminHostMatches, $host]);
             if (!$link) return null;
-            $days = (int)(Settings::get('trust', [])['authorised_days'] ?? 7);
             DB::q('INSERT INTO cleared_ips (site_id, ip, link_id, expires_at)
                    VALUES (?, ?::cidr, ?, CASE WHEN ?::int IS NULL THEN NULL ELSE now() + make_interval(secs => ?::int) END)
-                   ON CONFLICT (scope, ip) DO UPDATE SET link_id = excluded.link_id, expires_at = excluded.expires_at',
+                   ON CONFLICT (scope, ip, link_id) DO UPDATE SET expires_at = excluded.expires_at',
                 [$link['site_id'], $cidr, $link['id'], $link['grant_secs'], $link['grant_secs']]);
-            if (!IP::isPrivate(explode('/', $cidr)[0])) {
-                // authorised on the link's site only (docs/security-hardening.md §5); a global entry stays global
-                DB::q("INSERT INTO trusted_ips (ip, kind, source, last_seen, expires_at, scopes)
-                       VALUES (?::cidr, 'authorised', ?, now(), now() + make_interval(days => ?), ARRAY[?]::text[])
-                       ON CONFLICT (ip) DO UPDATE SET last_seen = now(),
-                         expires_at = CASE WHEN trusted_ips.kind = 'trusted' THEN trusted_ips.expires_at
-                                           ELSE greatest(trusted_ips.expires_at, excluded.expires_at) END,
-                         scopes = CASE WHEN trusted_ips.kind = 'trusted' OR '*' = ANY(trusted_ips.scopes) OR excluded.scopes[1] = ANY(trusted_ips.scopes) THEN trusted_ips.scopes
-                                       ELSE trusted_ips.scopes || excluded.scopes END",
-                    [$cidr, 'link:' . $link['id'], $days, $link['site_id'] ?? 'admin']);
-            }
+            // cleared_ips alone supplies the site exemption and the firewall web exception.
             return $link;
         });
         if (!$l) return [false, 'This link is not valid (any more).', null];

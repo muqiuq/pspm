@@ -8,8 +8,13 @@ function check(bool $c, string $what): void { echo ($c ? 'ok   ' : 'FAIL ') . $w
 $pass = 'a long export passphrase';
 $mode = $argv[1] ?? 'export';
 if ($mode === 'export') {
+    DB::q("INSERT INTO ip_activity (ip, hour, data) VALUES ('198.51.215.22/32', now(), ?::jsonb)",
+        [json_enc(['paths' => ['/.pspm/access/history-token-marker' => 1]])]);
+    DB::q("INSERT INTO attack_paths (host, path, day, data) VALUES ('review.test', '/.pspm/access/history-token-marker', current_date, '{}'),
+           ('review.test', '/.pspm/access/history-token-marker2', current_date, '{}')");
     $json = Export::encode(Export::build($pass, true, ['letsencrypt' => base64_encode('fake-tar'), 'never_block' => "203.0.113.9\n"]));
     file_put_contents('/tmp/export1.json', $json);
+    check(!str_contains($json, 'history-token-marker'), 'old link paths are redacted from exported history');
     $d = json_decode($json, true);
     check($d['format'] === 'pspm-export' && isset($d['secrets']['ciphertext']), 'export has the format header and an encrypted part');
     check(!str_contains($json, '$argon2id$') && !str_contains($json, 'BEGIN PRIVATE KEY') && !str_contains($json, '"v1:'), 'no password hash, key or sealed value in the plain part');
@@ -18,8 +23,14 @@ if ($mode === 'export') {
     try { Export::open(json_encode($t), $pass); check(false, 'tamper'); } catch (InvalidArgumentException) { check(true, 'a changed file is refused (tamper-evident)'); }
     [$doc, $sec] = Export::open($json, $pass);
     check(isset($sec['tls']) && count(array_filter(array_keys($sec), fn($k) => str_starts_with($k, 'users|'))) >= 1, 'secrets decrypt: users and TLS material');
-    DB::pdo()->exec('DROP DATABASE IF EXISTS pspm2');
-    DB::pdo()->exec('CREATE DATABASE pspm2');
+    $bad = $d;
+    $bad['secrets']['memlimit'] = 1;
+    try { Export::open(json_encode($bad), $pass); check(false, 'unknown KDF profile'); }
+    catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'parameters'), 'unknown KDF profile refused before hashing'); }
+    $bad = $doc;
+    $bad['users']['users'][0]['unrecognised_field'] = true;
+    try { Export::apply($bad, $sec, ''); check(false, 'unknown column'); }
+    catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'columns'), 'unknown columns refused before changing data'); }
     echo "export written\n";
 } elseif ($mode === 'import') {
     [$doc, $sec] = Export::open((string)file_get_contents('/tmp/export1.json'), $pass);

@@ -19,7 +19,7 @@ if (is_post()) {
                 break;
             case 'scan_mode':
                 $ai = AI::settings();
-                $ai['mode'] = Validate::enum(post('mode'), ['enforce', 'dry-run', 'collect']) ?? 'enforce';
+                $ai['mode'] = Validate::enum(post('mode'), ['enforce', 'dry-run', 'collect']) ?? throw new InvalidArgumentException('Invalid scan mode.');
                 // a box that started with the verifier requirement may not choose enforce without one (docs/security-hardening.md §7.1)
                 if ($ai['mode'] === 'enforce' && !empty($ai['verifier_required']) && !AI::configured('verify')) {
                     throw new InvalidArgumentException('Enforce needs a verification model on this box: set one under Settings → Models first.');
@@ -145,13 +145,15 @@ if ($tab === 'overview'):
     <div class="row g-3">
       <div class="col-lg-4"><div class="card"><div class="card-body small">
         <h2 class="h6">Scan</h2>
+        <?php if ($problem = SecScan::health()['problem']): ?><div class="text-danger"><?= h($problem) ?></div><?php endif; ?>
+        <div>Only enforce mode applies new AI and behaviour decisions. Existing rules, active traps, login bans and unknown-host protection stay on in all modes.</div>
         <div>Mode: <strong><?= h($ai['mode']) ?></strong> · AI: <?= AI::configured() ? h($ai['model']) : 'off (no model or key; set it in Settings)' ?></div>
         <div>Aggressiveness: <a href="/settings#ai"><?= h(Blocks::aggressiveness()) ?></a> (blocks from confidence <?= h(Blocks::minConfidence()) ?>,
           judged after <?= h(Blocks::evidenceNeeded()['probes']) ?> requests by IP or <?= h(Blocks::evidenceNeeded()['exploits']) ?> exploit attempts)</div>
         <?php $fb = Settings::get('scan', [])['feedback_tripped'] ?? null; if ($fb && $ai['mode'] === 'dry-run'): ?>
           <div class="text-warning-emphasis">Switched to dry-run by itself at <?= h(fmt_time($fb['at'])) ?>: admins removed <?= h($fb['removed']) ?> of <?= h($fb['blocks']) ?> AI blocks
             within 7 days. Check them (AI log), then set the mode back to enforce.</div><?php endif; ?>
-        <div>Log read: <?= $last ? h(ago($last['started_at'])) : 'never' ?> (every minute)</div>
+        <div>Log scan: <?= $last ? ($last['finished_at'] ? h(ago($last['finished_at'])) : 'running') : 'never' ?> (every minute)</div>
         <div>Analysis: <?= $lastA ? ($lastA['finished_at'] === null ? 'running since ' . h(ago($lastA['started_at'])) : h(ago($lastA['started_at'])) . ', took '
             . h(human_secs(max(0, strtotime($lastA['finished_at']) - strtotime($lastA['started_at']))))) : 'never' ?> (every 4 minutes)
           <?php if ($lastA && $lastA['stats']): ?><details class="d-inline"><summary class="d-inline text-muted">details</summary><pre class="small mb-0"><?= h($lastA['stats']) ?></pre></details><?php endif; ?></div>
@@ -173,7 +175,8 @@ if ($tab === 'overview'):
           <button class="btn btn-sm btn-outline-secondary">Set</button></form><?php endif; ?>
       </div></div></div>
       <div class="col-lg-8"><div class="card"><div class="card-body small">
-        <h2 class="h6">Blocks <span class="text-muted"><?= count($blocks) ?> active in nginx<?= $fw ? ', ' . (int)(($fw['sets']['pspm-block4'] ?? 0) + ($fw['sets']['pspm-block6'] ?? 0)) . ' in the firewall' : '' ?></span></h2>
+        <?php if ($problem = State::problem($ns)): ?><div class="text-danger"><?= h($problem) ?></div><?php endif; ?>
+        <h2 class="h6">Blocks <span class="text-muted"><?= count($blocks) ?> configured, <?= h((string)($ns['loaded']['blocked']['count'] ?? 'unknown')) ?> loaded in nginx<?= $fw ? ', ' . (int)(($fw['sets']['pspm-block4'] ?? 0) + ($fw['sets']['pspm-block6'] ?? 0)) . ' in the firewall' : '' ?></span></h2>
         <div><?php foreach ($bySource as $s => $n) echo badge('grey', "$s: $n") . ' '; ?></div>
         <table class="table table-sm mt-2"><thead><tr><th>Address</th><th>Source</th><th>Reason</th><th>Until (nginx)</th><th>Firewall</th><th></th></tr></thead><tbody>
         <?php foreach (array_slice($blocks, 0, 100) as $b): $fwUntil = $b['firewall'] ? ($b['firewall_until'] ?? $b['expires_at']) : null; ?>
@@ -190,7 +193,8 @@ if ($tab === 'overview'):
 <?php elseif ($tab === 'behaviour'):
     $findings = DB::all("SELECT * FROM risk_findings ORDER BY (status = 'open') DESC, created_at DESC LIMIT 200"); ?>
     <p class="small text-muted">Behaviour over time per address, certificate, signed-in user and access link (plan §15.7). Findings about authorised actors are never blocked automatically.
-      A risky untrusted address is blocked when nobody reacts within <?= h($ai['reaction_hours']) ?> hours.</p>
+      In enforce mode, eligible findings can trigger a block after <?= h($ai['reaction_hours']) ?> hours.
+      Disputed or unverified decisions require review and have no automatic deadline.</p>
     <?php $lastS = Behaviour::lastSearch(); $nextS = Behaviour::nextSearch(); ?>
     <p class="small">Search for findings every <?= h(Behaviour::intervalHours()) ?> hours (<a href="/settings#blocking">Settings</a>):
       last <?= $lastS ? h(date('Y-m-d H:i', $lastS)) : 'never' ?>, next <?= $nextS ? h(date('Y-m-d H:i', max($nextS, time()))) : 'with the next scan round' ?>.

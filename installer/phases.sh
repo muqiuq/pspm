@@ -130,6 +130,7 @@ phase_users_dirs() {
     phase 4 "Users, directories, secrets"
     getent group pspm >/dev/null || run "group pspm" groupadd --system pspm || fail "Cannot create group pspm" 1
     getent passwd pspm >/dev/null || run "user pspm" useradd --system --gid pspm --home-dir "$VAR" --no-create-home --shell /usr/sbin/nologin pspm || fail "Cannot create user pspm" 1
+    getent passwd pspm-migrate >/dev/null || run "user pspm-migrate" useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin pspm-migrate || fail "Cannot create migration user" 1
     getent passwd pspm-render >/dev/null || run "user pspm-render" useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin pspm-render || fail "Cannot create user pspm-render" 1
 
     install -d -m 0751 -o root -g pspm "$ETC"
@@ -144,15 +145,15 @@ phase_users_dirs() {
     [[ -f $ETC/never-block ]] || printf '# Addresses or networks that the firewall never blocks (one per line).\n# Private ranges are never blocked anyway.\n' >"$ETC/never-block"
 
     # Secrets: generated once, never overwritten.
-    if [[ ! -f $ETC/db.env ]]; then
-        (umask 027; printf 'POSTGRES_USER=pspm\nPOSTGRES_DB=pspm\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" >"$ETC/db.env")
-        info "Generated the database password ($ETC/db.env)"
+    if [[ ! -f $ETC/db-admin.env ]]; then
+        (umask 077; printf 'POSTGRES_USER=pspm\nPOSTGRES_DB=pspm\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" >"$ETC/db-admin.env")
     fi
+    chown root:root "$ETC/db-admin.env"; chmod 0600 "$ETC/db-admin.env"
     if [[ ! -f $ETC/app.key ]]; then
         (umask 027; openssl rand -base64 32 >"$ETC/app.key")
         info "Generated the application key ($ETC/app.key)"
     fi
-    chown root:pspm "$ETC/db.env" "$ETC/app.key"; chmod 0640 "$ETC/db.env" "$ETC/app.key"
+    chown root:pspm "$ETC/app.key"; chmod 0640 "$ETC/app.key"
     # The browser challenge's key (PBC's POW_SECRET, docs/browser-challenge.md §4.5): read by nginx's
     # master as root, never by the UI. A new one ends every pass: delete it and run install.sh.
     if [[ ! -f $ETC/challenge.key ]]; then
@@ -251,12 +252,26 @@ phase_database() {
 }
 
 # ---------------------------------------------------------------- 6 backup
+db_password() { sed -n 's/^POSTGRES_PASSWORD=//p' "$1"; }
+db_empty() {
+    PGPASSWORD=$(db_password "$1") docker exec -e PGPASSWORD pspm-postgres psql -U pspm -d pspm \
+        -tAc "SELECT to_regclass('public.schema_migrations') IS NULL" 2>/dev/null
+}
 phase_backup() {
     phase 6 "Backup"
     local empty
-    empty=$(PGPASSWORD=$(grep '^POSTGRES_PASSWORD=' "$ETC/db.env" | cut -d= -f2-) \
-        docker exec -e PGPASSWORD pspm-postgres psql -U pspm -d pspm -tAc "SELECT to_regclass('public.schema_migrations') IS NULL" 2>/dev/null)
-    if [[ $empty == t || -z $empty ]]; then
+    # Before schema 10 the web account shared the owner password. On an upgrade
+    # try the new credentials first so a retry after a committed rotation works.
+    DB_ADMIN_FILE="$ETC/db-admin.env"
+    if ! empty=$(db_empty "$DB_ADMIN_FILE"); then
+        if grep -qs '^POSTGRES_USER=pspm$' "$ETC/db.env"; then
+            DB_ADMIN_FILE="$ETC/db.env"
+            empty=$(db_empty "$DB_ADMIN_FILE") || fail "Cannot check database before backup." 1
+        else
+            fail "Cannot check database before backup." 1
+        fi
+    fi
+    if [[ $empty == t ]]; then
         note "The database is empty; nothing to back up."
         phase_end skip "empty database"
         return
@@ -264,7 +279,7 @@ phase_backup() {
     local dir
     dir=$BACKUPS/pre-install-$(date +%Y%m%d-%H%M%S)
     install -d -m 0750 -o root -g pspm "$dir"
-    if PGPASSWORD=$(grep '^POSTGRES_PASSWORD=' "$ETC/db.env" | cut -d= -f2-) \
+    if PGPASSWORD=$(db_password "$DB_ADMIN_FILE") \
         docker exec -e PGPASSWORD pspm-postgres pg_dump -U pspm -d pspm -Fc >"$dir/db.dump" 2>"$dir/pg_dump.err"; then
         chmod 0640 "$dir/db.dump"; chgrp pspm "$dir/db.dump"
         rm -f "$dir/pg_dump.err"
@@ -286,8 +301,17 @@ phase_backup() {
 # ---------------------------------------------------------------- 7 migrations
 phase_migrations() {
     phase 7 "Database migrations"
-    run "migrate" as_pspm php "$PSPM_REPO/app/bin/migrate.php" "$PSPM_REPO/db/migrations" \
-        || fail "A migration failed. The database is unchanged by it (transactions). See the log." 1
+    local runtime="$ETC/db.env"
+    if ! grep -qs '^POSTGRES_USER=pspm_runtime$' "$runtime"; then
+        runtime="$ETC/db.env.next"
+        (umask 077; printf 'POSTGRES_USER=pspm_runtime\nPOSTGRES_DB=pspm\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" >"$runtime")
+    fi
+    # Only the migration process receives the owner credential, over stdin.
+    { db_password "$DB_ADMIN_FILE"; db_password "$runtime"; db_password "$ETC/db-admin.env"; } |
+        run "migrate" runuser -u pspm-migrate -- php "$PSPM_REPO/app/bin/migrate.php" "$PSPM_REPO/db/migrations" --provision-runtime \
+        || fail "Migration or runtime database setup failed. See the log." 1
+    chown root:pspm "$runtime"; chmod 0640 "$runtime"
+    if [[ $runtime != "$ETC/db.env" ]]; then mv -f "$runtime" "$ETC/db.env" || fail "Cannot install runtime credentials" 1; fi
     ok "Schema up to date"
     phase_end ok
 }
@@ -424,6 +448,7 @@ LimitNOFILE=65535"; then
 # ---------------------------------------------------------------- 10 firewall
 phase_firewall() {
     phase 10 "Firewall"
+    run "publish state" as_pspm php "$(app_dir)/bin/state.php" || fail "Could not publish firewall snapshots." 1
     if [[ $FIRST_RUN == 1 && -n ${SSH_CLIENT_ADDR:-} ]] && ! is_private_addr "$SSH_CLIENT_ADDR"; then
         if ! grep -qxF "$SSH_CLIENT_ADDR" "$ETC/never-block"; then
             printf '%s   # SSH client of the first install.sh run (%s)\n' "$SSH_CLIENT_ADDR" "$(date +%F)" >>"$ETC/never-block"
@@ -461,7 +486,6 @@ phase_bootstrap() {
     else
         fail "Creating the first user failed (see log)." 1
     fi
-    run "publish state" as_pspm php "$(app_dir)/bin/state.php" || warn "Could not publish the snapshot files yet."
     touch "$ETC/installed"
     phase_end ok
 }
@@ -470,28 +494,22 @@ phase_bootstrap() {
 phase_import() {
     phase 11 "Import $(basename "$IMPORT_FILE")"
     local work pass out ok
-    work=$(mktemp -d /run/pspm/import.XXXXXX); chmod 0755 "$work"
-    cp "$IMPORT_FILE" "$work/import.json"; chmod 0644 "$work/import.json"
+    work=$(mktemp -d /run/pspm/import.XXXXXX) || fail "Cannot create import directory" 1
+    chgrp pspm "$work" && chmod 0750 "$work" && install -g pspm -m 0640 "$IMPORT_FILE" "$work/import.json" || fail "Cannot stage import" 1
     [[ -t 0 ]] || fail "The import asks for the export passphrase; run it in a terminal." 1
     printf '  Export passphrase: '; read -r -s pass; printf '\n'
     _log INFO "import of $IMPORT_FILE (passphrase entered, not logged)"
-    imp() { runuser -u pspm -- env PSPM_IMPORT_PASSPHRASE="$pass" PSPM_IMPORTER="" PSPM_ACTOR="root (${SUDO_USER:-root} via install.sh --import)" php "$(app_dir)/bin/import.php" "$@"; }
+    imp() { runuser -u pspm -- env PSPM_IMPORTER="" PSPM_ACTOR="root (${SUDO_USER:-root} via install.sh --import)" php "$(app_dir)/bin/import.php" "$@" --pass-stdin <<<"$pass"; }
     if ! capture out "import preview" imp preview "$work/import.json"; then rm -rf "$work"; fail "The file cannot be imported (wrong passphrase, changed file or a newer format; see log)." 1; fi
     log_raw "$out"
     jq -r '"  exported: \(.exported_at)\n  users: \(.users | join(", "))\n  sites: \(.counts["sites.sites"]), backends: \(.counts["backends.backends"]), CAs: \(.counts["pki.cas"]), sign-in providers: \(.counts["signin.providers"])\n  Let'"'"'s Encrypt material: \(.tls)"' <<<"$out"
     jq -r '.conflicts[]? | "  conflict: " + .' <<<"$out"
     if [[ ${ASSUME_YES:-0} != 1 ]]; then printf '  This replaces everything on this box. Type IMPORT to continue: '; read -r ok; [[ $ok == IMPORT ]] || { rm -rf "$work"; fail "Import cancelled." 3; }; fi
+    imp tls "$work/import.json" | python3 -I "$(app_dir)/bin/tls_material.py" check || { rm -rf "$work"; fail "Invalid certificate material." 1; }
     run "import" imp apply "$work/import.json" || { rm -rf "$work"; fail "The import failed; the database is unchanged (one transaction)." 1; }
-    local tls le
-    tls=$(imp tls "$work/import.json" 2>/dev/null || echo null)
-    le=$(jq -r '.letsencrypt // ""' <<<"$tls" 2>/dev/null)
-    if [[ -n $le ]]; then
-        [[ -d /etc/letsencrypt ]] && cp -a /etc/letsencrypt "/etc/letsencrypt.pre-import-$(date +%Y%m%d-%H%M%S)"
-        mkdir -p /etc/letsencrypt
-        if base64 -d <<<"$le" | tar -C /etc/letsencrypt -xzf -; then ok "Let's Encrypt material restored"; letsencrypt_acls; else warn "The Let's Encrypt material could not be unpacked."; fi
-        jq -r '.never_block // empty' <<<"$tls" >"$ETC/never-block.new" && [[ -s $ETC/never-block.new ]] && mv "$ETC/never-block.new" "$ETC/never-block"
-        rm -f "$ETC/never-block.new"
-    fi
+    imp tls "$work/import.json" | python3 -I "$(app_dir)/bin/tls_material.py" restore \
+        || { rm -rf "$work"; fail "Database restored, TLS restore failed." 1; }
+    letsencrypt_acls
     rm -rf "$work"
     run "commit imported configuration" as_pspm php "$(app_dir)/bin/revision.php" commit-working "imported from $(basename "$IMPORT_FILE")" \
         || warn "The imported configuration is not valid as it is; fix it on Changes."

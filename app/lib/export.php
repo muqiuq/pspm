@@ -21,7 +21,7 @@ final class Export
         'backends'   => ['backends' => ['backends', 'id', []]],
         'sites'      => ['sites' => ['sites', 'id', []], 'hosts' => ['site_hosts', 'host', []]],
         'revisions'  => ['revisions' => ['config_revisions', 'id', []], 'applies' => ['applies', 'id', []]],
-        'access'     => ['links' => ['access_links', 'id', ['token_hash' => 'raw']], 'cleared' => ['cleared_ips', 'scope, ip', []], 'bans' => ['banned_ips', 'ip', []]],
+        'access'     => ['links' => ['access_links', 'id', ['token_hash' => 'raw']], 'cleared' => ['cleared_ips', 'scope, ip, link_id', []], 'bans' => ['banned_ips', 'ip', []]],
         'signin'     => ['providers' => ['oauth_providers', 'id', ['client_secret_enc' => 'seal', 'cookie_secret_enc' => 'seal']]],
         'pki'        => ['cas' => ['cas', 'id', ['key_wrapped' => 'raw']], 'client_certs' => ['client_certs', 'id', []]],
         'security'   => ['trusted' => ['trusted_ips', 'ip', []], 'blocks' => ['blocks', 'ip', []], 'block_history' => ['block_history', 'id', []],
@@ -36,7 +36,7 @@ final class Export
 
     private static function jsonbColumns(string $table): array
     {
-        return array_column(DB::all("SELECT column_name FROM information_schema.columns WHERE table_name = ? AND data_type = 'jsonb'", [$table]), 'column_name');
+        return array_column(DB::all("SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND data_type = 'jsonb'", [$table]), 'column_name');
     }
 
     private static function rows(string $table, string $pk): array
@@ -54,7 +54,7 @@ final class Export
     /** Columns the database computes itself; they are neither exported nor inserted. */
     private static function generatedColumns(string $table): array
     {
-        return array_column(DB::all("SELECT column_name FROM information_schema.columns WHERE table_name = ? AND is_generated = 'ALWAYS'", [$table]), 'column_name');
+        return array_column(DB::all("SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND is_generated = 'ALWAYS'", [$table]), 'column_name');
     }
 
     /** @param array|null $tls ['letsencrypt' => base64 tar.gz, 'never_block' => text] (CLI only) */
@@ -69,7 +69,7 @@ final class Export
             foreach ($tables as $label => [$table, $pk, $secretCols]) {
                 $rows = self::rows($table, $pk);
                 foreach ($rows as &$r) {
-                    $rid = implode('|', array_map(fn($c) => (string)$r[trim($c)], explode(',', $pk)));
+                    $rid = $secretCols ? implode('|', array_map(fn($c) => (string)$r[trim($c)], explode(',', $pk))) : '';
                     foreach ($secretCols as $col => $how) {
                         if (($r[$col] ?? null) === null) continue;
                         $secrets["$table|$rid|$col"] = $how === 'seal' ? Crypto::open($r[$col]) : $r[$col];
@@ -81,7 +81,16 @@ final class Export
                 $doc[$section][$label] = $rows;
             }
         }
-        if ($history) foreach (self::HISTORY as $label => [$table, $pk]) $doc['history'][$label] = self::rows($table, $pk);
+        if ($history) foreach (self::HISTORY as $label => [$table, $pk]) {
+            $rows = self::rows($table, $pk);
+            if ($table === 'attack_paths') {
+                // The path is part of the primary key. Collapsing many access
+                // URLs into a single placeholder would make a restore fail.
+                $rows = array_values(array_filter($rows, fn($row) => stripos($row['path'], '/.pspm/access/') === false));
+            }
+            // Older activity maps contain access tokens as keys as well as values.
+            $doc['history'][$label] = self::redactLinks($rows);
+        }
         if ($tls) $secrets['tls'] = $tls;
         $doc = ksort_deep($doc);
         $plain = json_canonical($doc, false);
@@ -95,6 +104,16 @@ final class Export
             'aead' => 'xchacha20poly1305', 'nonce' => base64_encode($nonce), 'ciphertext' => base64_encode($ct)];
         Audit::log('export', null, ['history' => $history, 'tls' => $tls !== null]);
         return $doc;
+    }
+
+    private static function redactLinks(array $rows): array
+    {
+        $clean = static fn(string $s) => preg_replace('~(/\.pspm/access/)[a-z0-9_-]+~i', '$1redacted', $s);
+        $result = [];
+        foreach ($rows as $key => $v) {
+            $result[is_string($key) ? $clean($key) : $key] = is_array($v) ? self::redactLinks($v) : (is_string($v) ? $clean($v) : $v);
+        }
+        return $result;
     }
 
     /** Settings values may hold sealed fields (…_enc): their plain value goes into the secrets. */
@@ -127,17 +146,51 @@ final class Export
         $s = $doc['secrets'] ?? null;
         unset($doc['secrets']);
         if (!is_array($s) || ($s['kdf'] ?? '') !== 'argon2id' || ($s['aead'] ?? '') !== 'xchacha20poly1305') throw new InvalidArgumentException('The encrypted part is missing or unknown.');
+        // The header is unauthenticated until the AEAD check. Accept only the
+        // cost profile emitted by this format before allocating Argon2 memory.
+        $decode = static fn($v) => is_string($v) ? base64_decode($v, true) : false;
+        $salt = $decode($s['salt'] ?? null);
+        $nonce = $decode($s['nonce'] ?? null);
+        $ct = $decode($s['ciphertext'] ?? null);
+        if (($s['opslimit'] ?? null) !== SODIUM_CRYPTO_PWHASH_OPSLIMIT_MODERATE
+            || ($s['memlimit'] ?? null) !== SODIUM_CRYPTO_PWHASH_MEMLIMIT_MODERATE
+            || !$salt || strlen($salt) !== SODIUM_CRYPTO_PWHASH_SALTBYTES
+            || !$nonce || strlen($nonce) !== SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES
+            || !$ct || strlen($ct) < SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_ABYTES) {
+            throw new InvalidArgumentException('Invalid encryption parameters.');
+        }
         $plain = json_canonical($doc, false);
-        $k = sodium_crypto_pwhash(32, $passphrase, base64_decode($s['salt']), (int)$s['opslimit'], (int)$s['memlimit'], SODIUM_CRYPTO_PWHASH_ALG_ARGON2ID13);
-        $sec = sodium_crypto_aead_xchacha20poly1305_ietf_decrypt(base64_decode($s['ciphertext']), hash('sha256', $plain, true), base64_decode($s['nonce']), $k);
+        $k = sodium_crypto_pwhash(32, $passphrase, $salt, $s['opslimit'], $s['memlimit'], SODIUM_CRYPTO_PWHASH_ALG_ARGON2ID13);
+        $sec = sodium_crypto_aead_xchacha20poly1305_ietf_decrypt($ct, hash('sha256', $plain, true), $nonce, $k);
         sodium_memzero($k);
         if ($sec === false) throw new InvalidArgumentException('Wrong passphrase, or the file was changed after the export.');
         return [$doc, json_decode($sec, true) ?: []];
     }
 
+    /** Only known columns may be used as identifiers in INSERT statements. */
+    private static function checkColumns(array $doc): void
+    {
+        $allowed = [];
+        foreach (DB::all("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'") as $c) {
+            $allowed[$c['table_name']][$c['column_name']] = true;
+        }
+        foreach (self::SECTIONS + ['history' => self::HISTORY] as $section => $tables) {
+            foreach ($tables as $label => [$table]) {
+                $rows = $doc[$section][$label] ?? [];
+                if (!is_array($rows) || !array_is_list($rows)) throw new InvalidArgumentException("Invalid records for $table.");
+                foreach ($rows as $row) {
+                    if (!is_array($row) || !$row || array_diff_key($row, $allowed[$table] ?? [])) {
+                        throw new InvalidArgumentException("Unexpected columns in $table.");
+                    }
+                }
+            }
+        }
+    }
+
     /** What an import would change. */
     public static function preview(array $doc, array $secrets, string $importer): array
     {
+        self::checkColumns($doc);
         $p = ['counts' => [], 'users' => [], 'conflicts' => [], 'tls' => isset($secrets['tls']), 'exported_at' => $doc['exported_at'] ?? '?'];
         foreach (self::SECTIONS as $section => $tables) foreach ($tables as $label => [$table]) $p['counts']["$section.$label"] = count($doc[$section][$label] ?? []);
         foreach ($doc['history'] ?? [] as $label => $rows) $p['counts']["history.$label"] = count($rows);
@@ -167,6 +220,7 @@ final class Export
      */
     public static function apply(array $doc, array $secrets, string $importer): array
     {
+        self::checkColumns($doc);
         $order = [];
         foreach (self::SECTIONS as $section => $tables) foreach ($tables as $label => $t) $order[] = [$section, $label, ...$t];
         $hist = [];
@@ -184,8 +238,14 @@ final class Export
                 $gen = self::generatedColumns($table);
                 $n = 0;
                 foreach ($doc[$section][$label] ?? [] as $r) {
+                    if ($table === 'trusted_ips' && $r['kind'] === 'authorised' && str_starts_with($r['source'], 'link:')) continue;
+                    if ($table === 'behaviour_hours' && ($doc['schema_version'] ?? 0) < 10 && !empty($r['data']['xs_req'])) {
+                        $r['data']['req'] = max(0, $r['data']['req'] - $r['data']['xs_req']);
+                        unset($r['data']['bytes'], $r['data']['mins']);
+                    }
+                    if ($table === 'risk_findings' && ($doc['schema_version'] ?? 0) < 10 && $r['pattern'] === 'scraping') $r['deadline'] = null;
                     if ($table === 'users' && $r['username'] === $importer) continue;
-                    $rid = implode('|', array_map(fn($c) => (string)$r[trim($c)], explode(',', $pk)));
+                    $rid = $secretCols ? implode('|', array_map(fn($c) => (string)$r[trim($c)], explode(',', $pk))) : '';
                     foreach ($secretCols as $col => $how) {
                         $v = $secrets["$table|$rid|$col"] ?? null;
                         $r[$col] = $v === null ? null : ($how === 'seal' ? Crypto::seal((string)$v) : $v);
@@ -204,7 +264,7 @@ final class Export
                     $n++;
                 }
                 $stats["$section.$label"] = $n;
-                foreach (DB::all("SELECT column_name FROM information_schema.columns WHERE table_name = ? AND column_default LIKE 'nextval%'", [$table]) as $c) {
+                foreach (DB::all("SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND column_default LIKE 'nextval%'", [$table]) as $c) {
                     DB::val("SELECT setval(pg_get_serial_sequence(?, ?), greatest(coalesce((SELECT max({$c['column_name']}) FROM $table), 0), 1))", [$table, $c['column_name']]);
                 }
             }

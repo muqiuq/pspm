@@ -4,7 +4,7 @@
 . "$(dirname "$(readlink -f "$0")")/_common.sh"
 dir=/var/lib/pspm/backups/nightly-$(date +%Y%m%d)
 install -d -m 0750 -o root -g pspm "$dir"
-PGPASSWORD=$(grep '^POSTGRES_PASSWORD=' /etc/pspm/db.env | cut -d= -f2-) docker exec -e PGPASSWORD pspm-postgres pg_dump -U pspm -d pspm -Fc >"$dir/db.dump" \
+PGPASSWORD=$(grep '^POSTGRES_PASSWORD=' /etc/pspm/db-admin.env | cut -d= -f2-) docker exec -e PGPASSWORD pspm-postgres pg_dump -U pspm -d pspm -Fc >"$dir/db.dump" \
     || { echo "pg_dump failed" >&2; exit 1; }
 if runuser -u pspm -- env PSPM_ACTOR="system (nightly backup)" php "$APP/bin/export.php" --backup >"$dir/export.json.tmp" 2>"$dir/export.err"; then
     mv "$dir/export.json.tmp" "$dir/export.json"; rm -f "$dir/export.err"

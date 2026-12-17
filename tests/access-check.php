@@ -36,6 +36,19 @@ Access::revokeLink($adminLink);
 check(!DB::val("SELECT 1 FROM cleared_ips WHERE scope = 'admin'"), 'revoking the admin link ends its clearance');
 check(DB::val("SELECT 1 FROM cleared_ips WHERE scope = ?", [$site['id']]) == 1, 'the site clearance stays');
 
+// Overlapping clearances on one site have independent sources and lifetimes.
+[$first, $t1] = Access::createLink($site['id'], 'independent', 3600, null, 1, '/');
+[$other, $t2] = Access::createLink($site['id'], 'indefinite', null, null, 1, '/');
+foreach ([$t1, $t2] as $token) check(Access::useLink($site['host'], $token, '203.0.113.52')[0], 'second address covered by an independent grant');
+$read = fn($name) => (string)file_get_contents(PSPM_STATE . "/$name.tsv");
+check(str_contains($read('cleared'), "|203.0.113.52\t0\t"), 'a permanent grant outlasts a timed grant');
+Access::revokeLink($other);
+check(Blocks::trustLevel('203.0.113.52') === 'scoped' && str_contains($read('cleared'), '|203.0.113.52')
+    && !str_contains($read('cleared'), "|203.0.113.52\t0\t"), 'revocation keeps the remaining timed grant');
+Access::revokeLink($first);
+check(Blocks::trustLevel('203.0.113.52') === null && !str_contains($read('cleared') . $read('trusted'), '203.0.113.52'),
+    'last revocation removes every link exemption in the database and both published snapshots');
+
 // leave one admin link with a clearance for the export round trip
 [, $t2] = Access::createLink(null, 'export round trip', null, null, 5, '/');
 Access::useLink('proxy.pspm.test', $t2, '203.0.113.51');

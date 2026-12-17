@@ -121,7 +121,7 @@ final class McpFields
     public const BACKEND = [
         'name' => ['The backend\'s name: 1–48 lower-case letters, digits, - and _, unique.', ['pattern' => '^[a-z0-9][a-z0-9_-]{0,47}$']],
         'protocol' => ['How nginx talks to the servers: http or https.', ['enum' => ['http', 'https']]],
-        'tls_verify' => ['With https, whether the servers\' certificates are checked: off, system (the system CAs) or custom (custom_ca).', ['enum' => ['off', 'system', 'custom']]],
+        'tls_verify' => ['With https, whether the servers\' certificates are checked: off, system (default, the system CAs) or custom (custom_ca).', ['enum' => ['off', 'system', 'custom']]],
         'tls_name' => ['The host name expected in the servers\' certificates and sent as SNI. Empty: from the first server\'s address.', self::HOST],
         'custom_ca' => ['One or more PEM certificates (public, never a key) to verify the servers against, when tls_verify is custom.', ['maxLength' => 65536]],
         'keepalive' => ['Idle connections to the servers kept open per worker. 0: none.', ['minimum' => 0, 'maximum' => 1024]],

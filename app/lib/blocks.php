@@ -128,6 +128,10 @@ final class Blocks
         }
         if (self::isBlocked($cidr)) return 'already blocked';
         if ($verdict !== 'block') return $verdict === 'watch' ? 'watch' : 'benign';
+        if (DB::val("SELECT 1 FROM ip_activity WHERE ip <<= ?::cidr AND hour > now() - interval '24 hours'
+                     HAVING sum((data->>'xs_req')::int) > 0 AND sum((data->>'req')::int) = sum((data->>'xs_req')::int)", [$cidr])) {
+            return 'only cross-site requests';
+        }
         if ($checkConfidence && $confidence < self::minConfidence()) return 'below threshold';
         return null;
     }
@@ -207,6 +211,13 @@ final class Blocks
         }
     }
 
+    public static function canEnforce(): bool
+    {
+        // A model call may outlast an operator switching the scanner to dry-run.
+        return AI::settings()['mode'] === 'enforce' && !self::decisionsPaused()
+            && (DB::val("SELECT value->>'mode' FROM settings WHERE key = 'ai'") ?? AI::DEFAULTS['mode']) === 'enforce';
+    }
+
     /**
      * Place an automatic block, honouring dry-run and the decisions breaker. Returns the outcome.
      * $firewall false keeps it in nginx (docs/security-hardening.md §6); an address authorised on
@@ -214,8 +225,7 @@ final class Blocks
      */
     public static function auto(string $ip, string $source, string $reason, ?int &$runCount = null, ?bool $firewall = null): string
     {
-        $mode = AI::settings()['mode'];
-        if (self::decisionsPaused() || $mode === 'dry-run') return 'would block (dry-run)';
+        if (!self::canEnforce()) return 'would block (dry-run)';
         $today = (int)DB::val('SELECT count(DISTINCT ' . self::NET_SQL . ") FROM block_history WHERE source IN ('ai', 'behaviour') AND created_by = 'system' AND created_at > now() - interval '24 hours'");
         if (($runCount ?? 0) >= self::BREAKER_RUN || $today >= self::BREAKER_DAY) {
             self::trip('decisions', ['run' => (int)($runCount ?? 0), 'day' => $today]);
@@ -279,10 +289,17 @@ final class Blocks
         return $n;
     }
 
+    /** An explicit release also cancels older pending nginx decisions for this range. */
+    public static function release(string $cidr, ?float $at = null): void
+    {
+        DB::q('INSERT INTO block_releases (ip, released_at) VALUES (?::cidr, coalesce(to_timestamp(?::double precision), clock_timestamp()))
+               ON CONFLICT (ip) DO UPDATE SET released_at = greatest(block_releases.released_at, excluded.released_at)', [$cidr, $at]);
+    }
+
     /** Remove blocks (admin): keeps the history and makes the guard skip it for 30 days. */
     public static function remove(string $cidr, string $reason, bool $trust): int
     {
-        $n = DB::q('DELETE FROM blocks WHERE ip <<= ?::cidr OR ip >>= ?::cidr', [$cidr, $cidr])->rowCount();
+        $n = Access::unblock($cidr);
         DB::q("UPDATE block_history SET removed_at = now(), removed_by = ?, removed_reason = ? WHERE (ip <<= ?::cidr OR ip >>= ?::cidr) AND removed_at IS NULL",
             [Audit::actor(), $reason ?: null, $cidr, $cidr]);
         if ($trust && !IP::neverBlocked($cidr)) {

@@ -22,7 +22,7 @@ final class DB
         return self::$pdo;
     }
 
-    /** The database credentials (KEY=value file shared with docker compose). */
+    /** Runtime credentials. The installer supplies separate migration credentials. */
     public static function env(): array
     {
         $env = [];

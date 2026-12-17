@@ -194,13 +194,18 @@ check($vc['role'] === 'verify' && !str_contains($vc['request'], '"verdict"') && 
 $setVerify('fake-benign');
 $v = $scanOne('198.51.202.2', '/.git/config');
 $f = DB::one("SELECT * FROM risk_findings WHERE actor = '198.51.202.2/32' AND pattern = 'ai_disputed'");
-check(!Blocks::isBlocked('198.51.202.2/32') && $v['outcome'] === 'disputed' && $f && $f['status'] === 'open' && $f['deadline'] !== null,
-    'the verifier disagrees: no block, a finding with the reaction deadline');
+check(!Blocks::isBlocked('198.51.202.2/32') && $v['outcome'] === 'disputed' && $f && $f['status'] === 'open' && $f['deadline'] === null,
+    'the verifier disagrees: no block or automatic deadline');
 $fe = json_dec($f['evidence']);
 check(($fe['main']['verdict'] ?? '') === 'block' && ($fe['verifier']['verdict'] ?? '') === 'benign', 'the finding shows both verdicts');
 DB::q("UPDATE risk_findings SET deadline = now() - interval '1 minute' WHERE id = ?", [$f['id']]);
 $n = 0; Behaviour::analyse($n, false);
-check(Blocks::isBlocked('198.51.202.2/32'), 'nobody reacted to the disagreement: blocked at the deadline');
+check(!Blocks::isBlocked('198.51.202.2/32') && DB::val('SELECT deadline FROM risk_findings WHERE id = ?', [$f['id']]) === null,
+    'an old deadline cannot convert verifier disagreement into a block');
+DB::q("UPDATE risk_findings SET created_at = now() - interval '30 days' WHERE id = ?", [$f['id']]);
+$reminder = Behaviour::analyse($n, false);
+check($reminder['reminders'] >= 1 && DB::val("SELECT notified->>'review' FROM risk_findings WHERE id = ?", [$f['id']]) === 'true'
+    && !Blocks::isBlocked('198.51.202.2/32'), 'an unanswered dispute triggers operator follow-up without enforcement');
 $setVerify('fake-500');
 $v = $scanOne('198.51.202.3', '/.env');
 check(!Blocks::isBlocked('198.51.202.3/32') && $v['outcome'] === 'not verified' && $v['verify_verdict'] === 'error', 'the verifier fails: no automatic block ("not verified")');
@@ -216,8 +221,8 @@ $brute = function (string $ip) use ($lines) {
 $setVerify('fake-benign');
 $brute('198.51.202.4');
 $f = DB::one("SELECT * FROM risk_findings WHERE actor = '198.51.202.4/32' AND pattern = 'brute_force'");
-check(!Blocks::isBlocked('198.51.202.4/32') && $f && $f['deadline'] !== null && (json_dec($f['ai'])['verifier']['class'] ?? '') === 'normal',
-    'behaviour: the verifier disagrees with "attack": no immediate block, the deadline stands');
+check(!Blocks::isBlocked('198.51.202.4/32') && $f && $f['deadline'] === null && (json_dec($f['ai'])['verifier']['class'] ?? '') === 'normal',
+    'behaviour: the verifier disagrees with "attack": manual review without an automatic deadline');
 $setVerify('fake-verify');
 $brute('198.51.202.5');
 check(Blocks::isBlocked('198.51.202.5/32'), 'behaviour: both say attack: blocked at once');

@@ -41,7 +41,9 @@ An access link opens **one site** for the address it is opened from.
 
 - Create it on *Access*, for a site whose policy contains *Cleared*.
 - The link lives on the site's own host name: `https://<site>/.pspm/access/<token>`. It is shown once; send it to the person it is for.
-- A visit clears the visitor's address for the chosen time. Revoking the link ends the clearances it gave.
+- The form defaults to one use, a one-hour grant and a link expiry at the end of tomorrow UTC.
+- Revoking a link ends that link's clearances and web exemptions. Any other valid grant stays in effect.
+- Everyone behind the same IPv4 address or IPv6 /64 shares a clearance. Use a scoped certificate or required sign-in when identity matters.
 - In the firewall, a cleared address passes only on the web ports, never SSH.
 
 ## Bans and blocks

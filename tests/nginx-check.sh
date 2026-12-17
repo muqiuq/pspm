@@ -15,7 +15,7 @@ mkcert /etc/letsencrypt/live/pspm-signin-peeeeeeee/fullchain.pem /etc/letsencryp
 mkdir -p /var/lib/pspm/state /var/www/acme /run/php
 printf '# pspm snapshot certs\n# serial 1\n# entries 0\n# strict 1\n# managed \n# refused_issuers \n' > /var/lib/pspm/state/certs.tsv
 echo "10.0.0.5 app.internal" >> /etc/hosts
-printf '# pspm snapshot blocked\n# serial 1\n# lens4 32\n# lens6 \n203.0.113.7/32\t0\tfw\n' > /var/lib/pspm/state/blocked.tsv
+printf '# pspm snapshot blocked\n# serial 1\n# entries 1\n# lens4 32\n# lens6 \n203.0.113.7/32\t0\tfw\n' > /var/lib/pspm/state/blocked.tsv
 # nginx -t only warns about two servers with one name (and ignores one): fail on it here
 ngt() { local out; out=$(nginx -t -p "$1/" -c nginx.conf 2>&1); local rc=$?; echo "$out"; [[ $rc == 0 ]] || return "$rc"; ! grep -q 'conflicting server name' <<<"$out"; }
 ngt "$rel"
@@ -36,6 +36,8 @@ grep -A3 'location = /signin-oidc' "$own/sites/app.example.ch.conf"
 # the site is LAN only (127.0.0.1 is not), some of its routes are public
 strip=/tmp/release-strip
 rm -rf "$strip"; mkdir -p "$strip"
+mkcert /tmp/backend.crt /tmp/backend.key origin.test
+openssl s_server -quiet -accept 127.0.0.1:8297 -cert /tmp/backend.crt -key /tmp/backend.key -www >/tmp/test-tls.log 2>&1 & tlspid=$!
 php /src/tests/render-fixture.php "$strip" strip >/dev/null
 cp -r /src/nginx/static "$strip/static"; cp -r /src/lua "$strip/lua"
 ngt "$strip"
@@ -47,6 +49,21 @@ ok() { echo "ok   $*"; }; bad() { echo "FAIL $*"; fails=$((fails + 1)); }
 pr() { curl -s --resolve printer.example.ch:80:127.0.0.1 "$@"; }
 get() { pr "http://printer.example.ch$1"; }
 hdr() { pr -o /dev/null -D - "http://printer.example.ch$1" | tr -d '\r' | grep -i "^$2:" | cut -d' ' -f2- || true; }
+for case in valid wrongname untrusted; do
+    want=502
+    if [[ $case == valid ]]; then want=200; fi
+    code=$(pr -o /dev/null -w '%{http_code}' "http://printer.example.ch/$case/")
+    [[ $code == "$want" ]] && ok "HTTPS backend $case returns $code" || bad "HTTPS backend $case returned $code"
+done
+kill "$tlspid" 2>/dev/null || true
+pr -o /dev/null 'http://printer.example.ch/.pspm/access/review-marker-abcdef012345'
+pr -o /dev/null 'http://printer.example.ch/%2epspm/access/review-marker-abcdef012345'
+pr -o /dev/null 'http://printer.example.ch/site1/callback?code=review-marker-abcdef012345'
+for logfile in /var/log/nginx/{access,pspm-security}.log; do
+    if grep -Fq 'review-marker' "$logfile" || ! grep -Fq '/.pspm/access/redacted' "$logfile"; then
+        bad "missing or unredacted access-link log entry in $logfile"
+    else ok "access route logged without token or query in $logfile"; fi
+done
 j=$(get '/site1/page?x=1')
 jq -e '.uri == "/page?x=1" and .prefix == "/site1" and .host == "printer.example.ch"' <<<"$j" >/dev/null \
     && ok "/site1/page?x=1 reaches the application as /page?x=1, with X-Forwarded-Prefix /site1 and the host name" || bad "/site1/page: $j"
@@ -339,6 +356,25 @@ curl -s --interface 127.0.0.6 --resolve printer.example.ch:80:127.0.0.1 -H "$H" 
 [[ $(code "$hd") == 403 ]] && grep -q 'name="salt"' "$pg" && ok "it is locked, not blocked: the challenge page" || bad "cross-site after the trap: $(code "$hd")"
 r=$(lsync '?status=1'); jq -e '.loaded.locks.count >= 1' <<<"$r" >/dev/null && ok "status reports the locks" || bad "status: $r"
 tail -n1 "$sec" | jq -e '.sfm == "" and .sfs == ""' >/dev/null && ok "security log: sfm and sfs are logged (empty for a navigation without them)" || bad "log fields: $(tail -n1 "$sec")"
+lsync >/dev/null
+test_pending() { curl -s --interface 127.0.0.5 --resolve printer.example.ch:80:127.0.0.1 -o /dev/null -w '%{http_code}' http://printer.example.ch/api/x || true; }
+[[ $(test_pending) == 000 ]] && outcome blocked && ok "an unrelated sync preserves a pending block" || bad "pending block lost"
+printf '# release 127.0.0.5/32 %s\n' "$(date +%s.%N)" >>/var/lib/pspm/state/blocked.tsv
+lsync >/dev/null
+[[ $(test_pending) == 200 ]] && ok "a dismissal releases a pending block" || bad "pending block not dismissed"
+# A stale removal cannot clear a later hit. A complete durable block takes over.
+curl -s --interface 127.0.0.5 --resolve printer.example.ch:80:127.0.0.1 -o /dev/null http://printer.example.ch/.env || true
+lsync >/dev/null
+[[ $(test_pending) == 000 ]] && ok "old dismissal cannot release a newer hit" || bad "newer hit lost"
+printf '# pspm snapshot blocked\n# serial 2\n# entries 1\n# lens4 32\n127.0.0.5/32\t0\tnginx\n' >/var/lib/pspm/state/blocked.tsv
+lsync >/dev/null
+[[ $(test_pending) == 000 ]] && ok "published block takes over" || bad "block missing"
+printf '# pspm snapshot blocked\n# serial 3\n# entries 1\n' >/var/lib/pspm/state/blocked.tsv
+lsync >/dev/null
+[[ $(test_pending) == 000 ]] && ok "truncated snapshot keeps last valid block" || bad "lost durable block"
+printf '# pspm snapshot blocked\n# serial 4\n# entries 0\n# lens4 \n' >/var/lib/pspm/state/blocked.tsv
+lsync >/dev/null
+[[ $(test_pending) == 200 ]] && ok "removing a published block ends enforcement" || bad "pending decision outlived durable block"
 # 4b. trust per site (docs/security-hardening.md §5): an address authorised on printer is exempt from traps and blocks
 #     there, and nowhere else
 printf '# pspm snapshot trusted\n# serial 1\n# lens4 32\n# lens6 \n127.0.0.9/32\t0\tauthorised:%s\n' "$P" >/var/lib/pspm/state/trusted.tsv

@@ -6,7 +6,7 @@ $id = Validate::uuid(get('id')) ?? null;
 $b = $id ? Model::backend($id) : null;
 if ($id && !$b) page_error(404, 'No such backend.');
 $errors = [];
-$form = $b ?? ['name' => '', 'protocol' => 'http', 'tls_verify' => 'off', 'tls_name' => '', 'custom_ca' => '', 'keepalive' => 16,
+$form = $b ?? ['name' => '', 'protocol' => 'http', 'tls_verify' => 'system', 'tls_name' => '', 'custom_ca' => '', 'keepalive' => 16,
     'header_buffer' => Validate::HEADER_BUFFER_DEFAULT,
     'servers' => [['addr' => '', 'weight' => 1, 'backup' => false, 'max_fails' => 1, 'fail_timeout' => 10]]];
 if (is_post()) {
@@ -67,8 +67,8 @@ page_start($b ? 'Backend ' . $b['name'] : 'New backend', '/backends');
 
   <h2 class="h6 mt-2">TLS to the backend (https only)</h2>
   <div class="row">
-    <div class="col-md-4"><?= f_select('tls_verify', 'Certificate check', $form['tls_verify'], ['off' => 'off', 'system' => 'system CAs', 'custom' => 'custom CA']) ?></div>
-    <div class="col-md-8"><?= f_text('tls_name', 'TLS name (SNI and verify name)', $form['tls_name'], $errors, 'Empty: the server\'s host name, or no SNI for an IP address') ?></div>
+    <div class="col-md-4"><?= f_select('tls_verify', 'Certificate check', $form['tls_verify'], ['off' => 'off (insecure)', 'system' => 'system CAs', 'custom' => 'custom CA']) ?></div>
+    <div class="col-md-8"><?= f_text('tls_name', 'TLS name (SNI and verify name)', $form['tls_name'], $errors, 'Use the certificate\'s DNS name for an IP backend. Defaults to the first server hostname.') ?></div>
   </div>
   <?= f_area('custom_ca', 'Custom CA (PEM)', (string)$form['custom_ca'], $errors, 'Only with "custom CA".', 4) ?>
 

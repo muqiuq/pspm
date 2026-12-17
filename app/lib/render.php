@@ -522,8 +522,8 @@ final class Renderer
         $hb = (int)($b['header_buffer'] ?? Validate::HEADER_BUFFER_DEFAULT);   // older revisions have no value
         if ($hb !== Validate::HEADER_BUFFER_DEFAULT) $o .= self::bufferLines($i, $hb);
         if ($b['protocol'] === 'https') {
-            $first = explode(':', trim(preg_replace('/\]:\d+$/', ']', $b['servers'][0]['addr']) ?? '', '[]'))[0];
-            $sni = $b['tls_name'] ?: (IP::valid($first) ? '' : preg_replace('/:\d+$/', '', $b['servers'][0]['addr']));
+            $first = trim(preg_replace('/:\d+$/', '', $b['servers'][0]['addr']), '[]');
+            $sni = $b['tls_name'] ?: (IP::valid($first) ? '' : $first);
             if ($sni !== '') $o .= "{$i}proxy_ssl_server_name on;\n{$i}proxy_ssl_name $sni;\n";
             if ($b['tls_verify'] === 'off') $o .= "{$i}proxy_ssl_verify off;\n";
             else {

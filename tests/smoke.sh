@@ -8,8 +8,18 @@ openssl rand -base64 32 >"$PSPM_ETC/app.key"
 printf 'POSTGRES_USER=pspm\nPOSTGRES_DB=pspm\nPOSTGRES_PASSWORD=testpw\n' >"$PSPM_ETC/db.env"
 export PSPM_DB_DSN='pgsql:host=pspm-pg-test;dbname=pspm'
 for i in $(seq 1 30); do php -r 'new PDO(getenv("PSPM_DB_DSN"), "pspm", "testpw");' 2>/dev/null && break; sleep 1; done
-php /src/app/bin/migrate.php /src/db/migrations
-php /src/app/bin/migrate.php /src/db/migrations
+admin=$(openssl rand -hex 24)
+runtime=$(openssl rand -hex 24)
+migrate() { printf '%s\n' "$1" "$runtime" "$admin" | php /src/app/bin/migrate.php /src/db/migrations --provision-runtime; }
+migrate testpw
+printf 'POSTGRES_USER=pspm_runtime\nPOSTGRES_DB=pspm\nPOSTGRES_PASSWORD=%s\n' "$runtime" >"$PSPM_ETC/db.env"
+migrate "$admin"
+php -r 'require "/src/app/lib/bootstrap.php";
+    $r = DB::one("SELECT * FROM pg_roles WHERE rolname = current_user");
+    if ($r["rolname"] !== "pspm_runtime" || $r["rolsuper"] || $r["rolcreatedb"] || $r["rolcreaterole"]
+        || DB::val("SELECT has_table_privilege(current_user, ?::text, ?::text)", ["schema_migrations", "UPDATE"])
+        || DB::val("SELECT has_schema_privilege(current_user, ?::text, ?::text)", ["public", "CREATE"])) exit(1);
+    echo "ok   restricted runtime database role\n";'
 php /src/app/bin/selftest.php
 pw=$(php /src/app/bin/user.php bootstrap | sed -n 's/^PASSWORD=//p')
 [[ -n $pw ]] || { echo "no bootstrap password"; exit 1; }
@@ -47,7 +57,8 @@ php /src/tests/credential-races.php
 echo "--- model writes (the functions behind the MCP write tools)"; php /src/tests/model-write-check.php
 echo "--- export/import"
 php /src/tests/export-check.php export
-PSPM_DB_DSN='pgsql:host=pspm-pg-test;dbname=pspm2' php /src/app/bin/migrate.php /src/db/migrations >/dev/null
+printf '%s\n' "$admin" | php -r '$pdo = new PDO(getenv("PSPM_DB_DSN"), "pspm", trim(fgets(STDIN))); $pdo->exec("CREATE DATABASE pspm2");'
+PSPM_DB_DSN='pgsql:host=pspm-pg-test;dbname=pspm2' migrate "$admin" >/dev/null
 PSPM_DB_DSN='pgsql:host=pspm-pg-test;dbname=pspm2' php /src/tests/export-check.php import
 cp -r /src/nginx/static /tmp/pki-release/static && cp -r /src/lua /tmp/pki-release/lua
 mkc() { mkdir -p "$(dirname "$1")"; openssl req -x509 -newkey rsa:2048 -nodes -subj "/CN=$3" -days 2 -keyout "$2" -out "$1" >/dev/null 2>&1; }
@@ -55,11 +66,29 @@ mkc /etc/letsencrypt/live/pspm-app-example-ch/fullchain.pem /etc/letsencrypt/liv
 mkc /etc/letsencrypt/live/pspm-admin/fullchain.pem /etc/letsencrypt/live/pspm-admin/privkey.pem proxy.example.ch
 mkc /etc/pspm/tls/ip.crt /etc/pspm/tls/ip.key 127.0.0.1
 mkdir -p /var/lib/pspm/state /var/www/acme && nginx -t -q -p /tmp/pki-release/ -c nginx.conf && echo "ok   nginx -t with the client CA bundle"
-php /src/tests/mcp-check.php   # the MCP connector: tokens, protocol, writes on every revision, no outsider data for write tokens
+printf '%s\n' "$admin" | php /src/tests/mcp-check.php   # the MCP connector: tokens, protocol, writes on every revision, no outsider data for write tokens
 echo "--- open changes, history, dashboard tiles" && php /src/tests/changes-check.php
 php /src/tests/mcp-write-check.php   # the MCP write tools: every tool over /mcp, every field against the UI, the Changes tick
 php /src/tests/mcp-read-check.php   # the MCP read tools: canaries, column classification, roles, untrusted text, paging
 php /src/tests/connector-check.php   # the MCP connector page: tokens, the tool reference per role, setup, calls, badge, tile
+php -S 127.0.0.1:9080 /src/tests/fake-sync.php >/tmp/sync-server.log 2>&1 &
+sleep 1
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -addext 'subjectAltName=IP:127.0.0.1' \
+    -days 1 -keyout /tmp/feed.key -out /tmp/feed.crt 2>/dev/null
+cat >/tmp/feed.conf <<'EOF'
+events {}
+http {
+    server {
+        listen 127.0.0.1:8449 ssl;
+        ssl_certificate /tmp/feed.crt;
+        ssl_certificate_key /tmp/feed.key;
+        location = /feed { return 302 https://127.0.0.1:8449/data; }
+        location = /data { return 200 "203.0.114.8\n"; }
+    }
+}
+EOF
+nginx -c /tmp/feed.conf
+php -d curl.cainfo=/tmp/feed.crt /src/tests/protection-check.php
 ls -la "$PSPM_VAR/state"
 php /src/app/bin/user.php list
 php /src/app/bin/user.php reset-otp admin

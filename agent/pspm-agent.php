@@ -24,6 +24,11 @@ const PEER_GRACE = 3600;
 // reloaded a day before the capped timeout runs out (load_set).
 const IPSET_MAX_TIMEOUT = 2147483;
 const RELOAD_MARGIN = 86400;
+// Reading a set back from the kernel costs about a second per million entries. Unchanged sets
+// up to VERIFY_ALWAYS entries are compared member by member on every sync; larger ones every
+// VERIFY_SECS, and in between only by the kernel's entry count (ipset list -t, milliseconds).
+const VERIFY_ALWAYS = 65536;
+const VERIFY_SECS = 900;
 
 const SETS = [
     'pspm-allow4'    => ['hash:net', 'inet', 0, 65536],
@@ -97,16 +102,31 @@ function snapshot(string $name, ?string $file = null, ?array &$meta = null): arr
 {
     $f = $file ?? STATE . "/$name.tsv";
     $meta = [];
-    if (!is_readable($f)) return [];
+    $required = in_array($name, ['blocked', 'banned'], true);
+    $lines = @file($f, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+    if ($lines === false) {
+        if ($required) throw new RuntimeException("Cannot read $name snapshot");
+        return [];
+    }
+    $rows = 0;
     $out = [];
     $now = time();
-    foreach (file($f, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $l) {
+    foreach ($lines as $l) {
         if ($l[0] === '#') { if (preg_match('/^#\s*(\S+)\s+(.*)$/', $l, $m)) $meta[$m[1]] = $m[2]; continue; }
         $parts = explode("\t", $l);
-        if (count($parts) !== 3 || !ctype_digit($parts[1])) continue;
+        if (count($parts) !== 3 || !ctype_digit($parts[1]) || ($required &&
+            (!norm($parts[0]) || !in_array($parts[2], $name === 'blocked' ? ['fw', 'nginx'] : ['login'], true)))) {
+            if ($required) throw new RuntimeException("Invalid $name snapshot row");
+            continue;
+        }
+        $rows++;
         $exp = (int)$parts[1];
         if ($exp !== 0 && $exp <= $now) continue;
         $out[] = [$parts[0], $exp, $parts[2]];
+    }
+    if ($required && (($meta['pspm'] ?? '') !== "snapshot $name" || !ctype_digit($meta['serial'] ?? '')
+        || (string)$rows !== ($meta['entries'] ?? null))) {
+        throw new RuntimeException("Incomplete $name snapshot");
     }
     return $out;
 }
@@ -239,6 +259,63 @@ function restore_culprit(string $err, string $script): string
 }
 
 /**
+ * The members of a set as the kernel prints them, key => seconds left (0: permanent, null: the
+ * set has no timeouts). Streams, so large feeds are not held twice. Returns false when the set
+ * cannot be read (see getReturn()).
+ */
+function kernel_entries(string $name): Generator
+{
+    $p = proc_open(['ipset', 'save', $name], [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+    if (!is_resource($p)) return false;
+    $prefix = "add $name ";
+    while (($line = fgets($pipes[1])) !== false) {
+        if (!str_starts_with($line, $prefix)) continue;
+        $f = explode(' ', rtrim($line), 6);
+        yield $f[2] => ($f[3] ?? '') === 'timeout' ? (int)($f[4] ?? 0) : null;
+    }
+    fclose($pipes[1]);
+    return proc_close($p) === 0;
+}
+
+/** [members in the kernel, whether they are exactly $expected], including equal-size replacements; [-1, false] when unreadable. */
+function kernel_members(string $name, array $expected): array
+{
+    $port = SETS[$name][0] === 'bitmap:port';
+    $count = 0;
+    $matches = true;
+    $members = kernel_entries($name);
+    foreach ($members as $key => $_) {
+        $count++;
+        if (!$matches || isset($expected[$key])) continue;
+        // the kernel prints a single address without /32 or /128; norm() only for other spellings
+        if (!$port && (isset($expected[$key . (str_contains($key, ':') ? '/128' : '/32')]) || isset($expected[norm($key)[0] ?? '']))) continue;
+        $matches = false;
+    }
+    if (!$members->getReturn()) return [-1, false];
+    return [$count, $matches && $count === count($expected)];
+}
+
+/** The kernel's entry count of a set (it drops expired entries first); -1 when unreadable. */
+function kernel_count(string $name): int
+{
+    [$rc, $out] = sh(['ipset', 'list', '-t', $name]);
+    return $rc === 0 && preg_match('/^Number of entries: (\d+)$/m', $out, $m) ? (int)$m[1] : -1;
+}
+
+/** Both block sets as the kernel holds them, as snapshot rows with $value; null when they cannot be read. */
+function kernel_blocks(string $value): ?array
+{
+    $now = time();
+    $rows = [];
+    foreach (['pspm-block4', 'pspm-block6'] as $set) {
+        $members = kernel_entries($set);
+        foreach ($members as $key => $left) $rows[] = [(string)$key, $left ? $now + $left : 0, $value];
+        if (!$members->getReturn()) return null;
+    }
+    return $rows;
+}
+
+/**
  * Replace a set's content atomically (build, swap, destroy). Skipped when the content is
  * unchanged, unless a capped timeout is about to run out (reload deadline in the agent state).
  */
@@ -252,10 +329,16 @@ function load_set(string $name, array $entries, array &$agentState): int
         $entries = array_slice($entries, 0, $max, true);
     }
     $now = time();
+    $n = count($entries);
     $hash = hash('sha256', json_encode($entries));
     $due = $agentState['reload'][$name] ?? null;
-    [$rc] = sh(['ipset', '-n', 'list', $name]);
-    if ($rc === 0 && ($agentState['hash'][$name] ?? '') === $hash && ($due === null || $now < $due)) return count($entries);
+    if (($agentState['hash'][$name] ?? '') === $hash && ($due === null || $now < $due)) {
+        // a large unchanged set compared recently: the count catches a flushed or grown set, the
+        // next member comparison an equal-size replacement
+        if ($n > VERIFY_ALWAYS && $now - ($agentState['verified'][$name] ?? 0) < VERIFY_SECS && kernel_count($name) === $n) return $n;
+        [$observed, $matches] = kernel_members($name, $entries);
+        if ($matches) { $agentState['verified'][$name] = $now; return $observed; }
+    }
     $tmp = $name . '-tmp';
     sh(['ipset', 'destroy', $tmp]);   // left over from an interrupted run
     [$script, $capped] = set_script($name, $entries, $now);
@@ -263,12 +346,20 @@ function load_set(string $name, array $entries, array &$agentState): int
     if ($rc !== 0) {
         $errors[] = "ipset restore $name: " . trim($err) . restore_culprit($err, $script) . '; the set keeps its previous content';
         sh(['ipset', 'destroy', $tmp]);
-        return -1;
+        unset($agentState['hash'][$name]);
+        return kernel_members($name, $entries)[0];
+    }
+    [$observed, $matches] = kernel_members($name, $entries);
+    if (!$matches) {
+        unset($agentState['hash'][$name]);
+        $errors[] = "$name: verification failed, observed $observed, expected $n";
+        return $observed;
     }
     $agentState['hash'][$name] = $hash;
+    $agentState['verified'][$name] = $now;
     if ($capped) $agentState['reload'][$name] = $now + IPSET_MAX_TIMEOUT - RELOAD_MARGIN;
     else unset($agentState['reload'][$name]);
-    return count($entries);
+    return $observed;
 }
 
 // ---------------------------------------------------------------- sync
@@ -282,6 +373,7 @@ function sync(): array
     $rules = setup_rules(!$off);
     $enforce = !preg_match('/^enforce\s*=\s*0/m', (string)@file_get_contents(STATE . '/firewall.conf'));
 
+    $preserveBlocks = false;
     $sets = array_fill_keys(array_keys(SETS), []);
     $add = function (string $set, string $cidr, int $exp) use (&$sets) {
         if (!isset($sets[$set][$cidr]) || ($sets[$set][$cidr] !== 0 && ($exp === 0 || $exp > $sets[$set][$cidr]))) $sets[$set][$cidr] = $exp;
@@ -305,10 +397,30 @@ function sync(): array
         $ck = explode('|', $key, 2)[1] ?? '';
         if ($n = norm($ck)) $add('pspm-allowweb' . $n[1], $n[0], $exp); else $dropped++;
     }
-    // block: PSPM blocks (firewall ones) and login bans
+    // block: PSPM blocks (firewall ones) and login bans. A snapshot that cannot be read is
+    // replaced by its last valid rows. Without any (none read since install, or the agent state
+    // is lost), the block sets as the kernel holds them stand in and are kept as its last valid
+    // rows: nothing is unblocked, the other snapshot's changes still load, and they survive a
+    // reboot. Only when the kernel cannot be read either do the block sets stay untouched.
     if ($enforce) {
         foreach ([['blocked', true], ['banned', false]] as [$snap, $needFw]) {
-            foreach (snapshot($snap) as [$key, $exp, $val]) {
+            try {
+                $rows = snapshot($snap);
+                $agentState['last_valid'][$snap] = $rows;
+            } catch (RuntimeException $ex) {
+                $rows = $agentState['last_valid'][$snap] ?? null;
+                if ($rows !== null) $errors[] = $ex->getMessage() . '; using the last valid snapshot';
+                elseif (($rows = kernel_blocks($needFw ? 'fw' : 'login')) !== null) {
+                    $agentState['last_valid'][$snap] = $rows;
+                    $errors[] = $ex->getMessage() . '; no valid one read before, keeping the blocks the firewall has';
+                } else {
+                    $errors[] = $ex->getMessage() . '; the block sets cannot be read either and stay as they are';
+                    $preserveBlocks = true;
+                    continue;
+                }
+            }
+            foreach ($rows as [$key, $exp, $val]) {
+                if ($exp && $exp <= time()) continue;
                 if ($needFw && $val !== 'fw') continue;
                 $n = norm($key);
                 if (!$n || never_blocked($n[0]) || $n[2] < ($n[1] === 4 ? 16 : 32)) { $dropped++; continue; }
@@ -334,8 +446,16 @@ function sync(): array
     $ports += ['80' => 0, '443' => 0];
     $sets['pspm-webports'] = $ports;
 
-    $counts = [];
-    foreach ($sets as $name => $entries) $counts[$name] = load_set($name, $entries, $agentState);
+    $counts = $expected = [];
+    foreach ($sets as $name => $entries) {
+        if ($preserveBlocks && str_starts_with($name, 'pspm-block')) {
+            $expected[$name] = null;
+            $counts[$name] = kernel_count($name);
+            continue;
+        }
+        $expected[$name] = count($entries);
+        $counts[$name] = load_set($name, $entries, $agentState);
+    }
 
     $counters = [];
     foreach ([4 => 'iptables', 6 => 'ip6tables'] as $fam => $bin) {
@@ -346,15 +466,27 @@ function sync(): array
         }
     }
     $status = ['heartbeat' => gmdate('c'), 'firewall_off' => $off, 'enforce' => $enforce, 'rules' => $rules,
-        'sets' => $counts, 'dropped_invalid' => $dropped, 'peers' => $peers, 'counters' => $counters, 'errors' => $errors];
+        'sets' => $counts, 'expected_sets' => $expected, 'dropped_invalid' => $dropped, 'peers' => $peers, 'counters' => $counters, 'errors' => $errors];
+    save_agent_state($agentState);
+    $status['errors'] = $errors;
     write_json(STATUS . '/firewall.json', $status);
-    @file_put_contents(AGENT_STATE, json_encode($agentState));
-    @chmod(AGENT_STATE, 0600);
     check_updates();
     // package counts: every hour from the lists as they are (the daily pspm-apt.timer refreshes them)
     if (!is_file(STATUS . '/apt.json') || time() - (int)filemtime(STATUS . '/apt.json') >= 3600) apt_status(false);
     write_motd();
     return $status;
+}
+
+function save_agent_state(array $agentState): void
+{
+    global $errors;
+    $tmp = AGENT_STATE . '.tmp';
+    $mask = umask(0077);
+    $data = json_encode($agentState, JSON_THROW_ON_ERROR);
+    if (file_put_contents($tmp, $data) !== strlen($data) || !rename($tmp, AGENT_STATE)) {
+        $errors[] = 'Could not save agent state';
+    }
+    umask($mask);
 }
 
 function write_json(string $path, array $data): void
@@ -495,6 +627,12 @@ $lock = fopen('/run/lock/pspm-agent.lock', 'c');
 if (!$lock || !flock($lock, LOCK_EX)) { logmsg('cannot take the agent lock'); exit(1); }
 switch ($cmd) {
     case 'setup':
+        // Boot starts a new kernel lifetime. Preserve peers and last good input, invalidate cached loads.
+        if (is_readable(AGENT_STATE)) {
+            $state = json_decode((string)file_get_contents(AGENT_STATE), true) ?: [];
+            unset($state['hash'], $state['reload']);
+            save_agent_state($state);
+        }
         setup_sets();
         $r = setup_rules(!is_file(ETC . '/firewall-off'));
         echo json_encode($r) . "\n";

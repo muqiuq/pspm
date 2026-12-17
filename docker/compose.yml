@@ -7,7 +7,7 @@ services:
     container_name: pspm-postgres
     network_mode: none                          # no network at all: Unix socket only
     restart: unless-stopped
-    env_file: /etc/pspm/db.env
+    env_file: /etc/pspm/db-admin.env
     environment:
       # Password authentication on the socket too (the image's default would be "trust").
       POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"

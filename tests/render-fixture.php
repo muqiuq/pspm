@@ -38,6 +38,20 @@ if (($argv[2] ?? '') === 'strip') {
         $s['routes'][] = $route('rsite1', '/site1/', ['conditions' => ['public'], 'signin' => 'none'], true);
         $s['routes'][] = $route('rsite2', '/site2/', ['conditions' => ['public']], true);
         $s['routes'][] = $route('rsite3', '/site3/', [], true);
+        if (is_file('/tmp/backend.crt')) {
+            foreach (['valid', 'wrongname', 'untrusted'] as $i => $case) {
+                $id = "7777777$i-7777-4777-8777-777777777777";
+                $in = ['name' => "tls-$case", 'protocol' => 'https', 'tls_name' => $case === 'wrongname' ? 'wrong.test' : 'origin.test',
+                    'servers' => [['addr' => '127.0.0.1:8297']]];
+                if ($case !== 'untrusted') $in += ['tls_verify' => 'custom', 'custom_ca' => file_get_contents('/tmp/backend.crt')];
+                [$backend, $errors] = Validate::backend($in);
+                if ($errors) throw new RuntimeException(json_enc($errors));
+                $doc['backends'][] = ['id' => $id] + $backend;
+                $tls = $route("r$case", "/$case/", ['conditions' => ['public']], false);
+                $tls['overrides']['backend'] = $id;
+                $s['routes'][] = $tls;
+            }
+        }
         $s['routes'][] = $route('rother', '/other/', ['conditions' => ['public']], false);
         foreach (['public' => ['access' => ['conditions' => ['public']]], 'private' => []] as $policy => $overrides) {
             foreach ([200, 204, 404] as $code) {

@@ -561,7 +561,7 @@ $siteCases = [
 $backendCases = [
     'name' => [['name' => 'mcpw-field3'], 'name', 'mcpw-field3'],
     'protocol' => [['protocol' => 'https'], 'protocol', 'https'],
-    'tls_verify' => [['protocol' => 'https', 'tls_verify' => 'system'], 'tls_verify', 'system'],
+    'tls_verify' => [['protocol' => 'https', 'tls_verify' => 'off'], 'tls_verify', 'off'],
     'tls_name' => [['protocol' => 'https', 'tls_name' => 'inner.pspm.test'], 'tls_name', 'inner.pspm.test'],
     'custom_ca' => [['protocol' => 'https', 'tls_verify' => 'custom', 'custom_ca' => $pem], 'custom_ca', trim($pem)],
     'keepalive' => [['keepalive' => 4], 'keepalive', 4],

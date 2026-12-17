@@ -8,6 +8,11 @@ them, this document wins once built. Each section names what it changes, what an
 box sees on the day it updates, and the tests. §12 goes through every interface an update
 touches.
 
+[The 15 December review](security-analysis-2026-12-15.md) updates the rules below.
+In schema 10, AI and behaviour enforcement, including watch locks and automatic
+trap activation, requires enforce mode. An unresolved verifier disagreement always
+requires review. Access links grant a web exemption only for the life of the clearance.
+
 ## Summary
 
 - **Request shape and a graded response.** Browsers tag every request with `Sec-Fetch-*`
@@ -376,14 +381,14 @@ everywhere. Behind CGNAT or an office NAT that is a lot of people.
 
 ## 6. Deadline blocks stay in nginx for volume patterns
 
-A `risky` finding about an untrusted address blocks on every port after the reaction time,
-also when no model assessed it. For an unauthenticated API client that scrapes a public
-site, that is a firewall drop for 24 hours.
+Only eligible findings in enforce mode have an automatic deadline. The response
+depends on the evidence and whether the verifier confirmed a proposed attack.
 
 | finding | block when nobody reacts |
 |---|---|
 | `brute_force` (an attack on a backend's login) | nginx and firewall, as today |
-| `enumeration`, `scraping`, `changed`, `probing`, `ai_disputed`, anything without an assessment | **nginx only**, escalation as today |
+| `enumeration`, `scraping`, `changed`, `probing`, anything without an assessment | **nginx only**, escalation as today |
+| `ai_disputed` or a failed verification | operator review, no automatic block |
 | evidence `xs` only (§1.5) | none; the finding stays open |
 
 `Blocks::add(…, firewall: false)` exists; the agent skips `nginx` entries already. Open
@@ -960,7 +965,7 @@ whole block, the 30-day default kept for authorised addresses, and the units act
 
 1. **Lock hours: 24 h**, the same as the pass lifetime (§1.3). A lock is undone by one
    solution anyway; the duration only matters for scripts, and for them a day is right.
-2. **A *watch* verdict locks by default** (§1.6), with or without a verifier. A lock is
+2. **In enforce mode a *watch* verdict locks by default** (§1.6), with or without a verifier. A lock is
    not a block: it costs a person one solution and a script its access to the web ports.
 3. **A missing verifier stays a warning** on existing boxes (§7.1). New installations
    cannot choose *enforce* without one.

@@ -1,5 +1,5 @@
 <?php
-// Import an export file (run as pspm). Passphrase in $PSPM_IMPORT_PASSPHRASE.
+// Import an export file (run as pspm). Read the passphrase from stdin with --pass-stdin.
 //   import.php preview <file>    what would change (JSON)
 //   import.php apply <file>      replace everything (one transaction)
 //   import.php tls <file>        the Let's Encrypt material (JSON) for root to restore
@@ -10,7 +10,8 @@ putenv('PSPM_ACTOR=' . (getenv('PSPM_ACTOR') ?: 'root (import)'));
 try {
     [$cmd, $file] = [$argv[1] ?? '', $argv[2] ?? ''];
     if (!in_array($cmd, ['preview', 'apply', 'tls'], true) || !is_readable($file)) { fwrite(STDERR, "usage: import.php preview|apply|tls <file>\n"); exit(64); }
-    [$doc, $secrets] = Export::open((string)file_get_contents($file), (string)getenv('PSPM_IMPORT_PASSPHRASE'));
+    $pass = in_array('--pass-stdin', $argv, true) ? rtrim((string)fgets(STDIN), "\r\n") : (string)getenv('PSPM_IMPORT_PASSPHRASE');
+    [$doc, $secrets] = Export::open((string)file_get_contents($file), $pass);
     $importer = (string)(getenv('PSPM_IMPORTER') ?: '');
     if ($cmd === 'preview') echo json_enc(Export::preview($doc, $secrets, $importer), true) . "\n";
     elseif ($cmd === 'tls') echo json_enc($secrets['tls'] ?? null) . "\n";

@@ -214,6 +214,7 @@ final class Traps
                 $st['retired']++;
             }
         }
+        if (!Blocks::canEnforce()) return $st;
         // scope: a pattern seen on at least 3 hosts applies to every host
         foreach (DB::all("SELECT kind, path, count(DISTINCT host) AS n FROM traps WHERE host <> '*' AND state IN ('shadow', 'active') GROUP BY kind, path HAVING count(DISTINCT host) >= 3") as $r) {
             self::add('*', $r['kind'], $r['path'], 'shadow', 'system', 'seen on ' . $r['n'] . ' hosts');
@@ -332,7 +333,7 @@ final class Traps
         Notify::event('findings', "Honeypot {$t['path']} hit by an ordinary visitor",
             "Address $cidr, an ordinary visitor in the last 24 hours, requested the active honeypot {$t['host']} {$t['path']}. "
             . ($t['pinned'] ? 'The trap is pinned and stays active.' : 'The trap is disabled.') . " The address is not blocked.\nCheck the trap on Security → Honeypots.", "trap-false:$id");
-        if (!$t['pinned']) State::publish('traps');
+        // The ingest job publishes the changed traps after its transaction commits.
     }
 
     /** Once after the update: traps on the paths browsers and crawlers request on their own are rejected (docs/security-hardening.md §4.1). */

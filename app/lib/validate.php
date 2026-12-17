@@ -207,7 +207,8 @@ final class Validate
         $b = ['name' => trim((string)($in['name'] ?? ''))];
         if (!preg_match('/^[a-z0-9][a-z0-9_-]{0,47}$/', $b['name'])) $e['name'] = 'Lower-case letters, digits, - and _ (max. 48).';
         $b['protocol'] = self::enum($in['protocol'] ?? 'http', ['http', 'https']) ?? 'http';
-        $b['tls_verify'] = self::enum($in['tls_verify'] ?? 'off', ['off', 'system', 'custom']) ?? 'off';
+        $b['tls_verify'] = self::enum($in['tls_verify'] ?? 'system', ['off', 'system', 'custom']);
+        if ($b['tls_verify'] === null) $e['tls_verify'] = 'Choose a certificate check.';
         $b['tls_name'] = '';
         if (($tn = trim((string)($in['tls_name'] ?? ''))) !== '') {
             $b['tls_name'] = self::host($tn) ?? '';

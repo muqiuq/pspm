@@ -27,7 +27,8 @@ final class Blocklists
         $b['url'] = trim((string)($in['url'] ?? ''));
         if (!str_starts_with($b['url'], 'https://') || !Validate::url($b['url'])) $e['url'] = 'An https:// URL.';
         $b['format'] = Validate::enum($in['format'] ?? 'plain', ['plain', 'jsonl']) ?? 'plain';
-        $b['field'] = preg_match('/^[A-Za-z0-9_.-]{1,40}$/', (string)($in['field'] ?? 'cidr')) ? (string)$in['field'] : 'cidr';
+        $field = (string)($in['field'] ?? 'cidr');
+        $b['field'] = preg_match('/^[A-Za-z0-9_.-]{1,40}$/', $field) ? $field : 'cidr';
         $b['refresh_hours'] = Validate::int($in['refresh_hours'] ?? 24, 1, 168) ?? 24;
         $b['mode'] = Validate::enum($in['mode'] ?? 'observe', ['block', 'observe']) ?? 'observe';
         $b['enabled'] = (bool)($in['enabled'] ?? true);
@@ -115,7 +116,7 @@ final class Blocklists
         if ($b['auth_header_enc']) $headers[] = Crypto::open($b['auth_header_enc']);
         $respHeaders = [];
         $ch = curl_init($b['url']);
-        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 60, CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_FOLLOWLOCATION => true,
+        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 60, CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_FOLLOWLOCATION => empty($b['auth_header_enc']),
             CURLOPT_MAXREDIRS => 3, CURLOPT_PROTOCOLS => CURLPROTO_HTTPS, CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS, CURLOPT_HTTPHEADER => $headers,
             CURLOPT_ENCODING => '', CURLOPT_NOPROGRESS => false,
             CURLOPT_PROGRESSFUNCTION => fn($c, $dlTotal, $dl) => $dl > self::MAX_BYTES ? 1 : 0,
@@ -131,6 +132,7 @@ final class Blocklists
         $prevCount = (int)(json_dec($b['last_status'])['entries'] ?? 0);
         $status = ['at' => $now, 'http' => $code];
         if ($body === false || ($code !== 200 && $code !== 304)) {
+            if ($code >= 300 && $code < 400 && $b['auth_header_enc']) $err = 'credentialed feed redirects are disabled, use the final HTTPS URL';
             $status += ['level' => $b['last_ok_at'] && time() - strtotime($b['last_ok_at']) > 2 * 86400 ? 'red' : 'amber',
                 'message' => 'download failed: ' . ($err ?: "HTTP $code") . '; the last good list stays (until it is 7 days old)', 'entries' => $prevCount];
             self::record($b, $status, null, false);

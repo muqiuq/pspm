@@ -24,7 +24,7 @@ KEEP_BACKUPS=20
 PACKAGES=(nginx libnginx-mod-http-lua luajit
           "php$PHP_VERSION-fpm" "php$PHP_VERSION-cli" "php$PHP_VERSION-pgsql" "php$PHP_VERSION-mbstring"
           "php$PHP_VERSION-curl" "php$PHP_VERSION-intl"
-          openssl ca-certificates curl jq certbot ipset iptables acl
+          openssl ca-certificates curl jq certbot python3-cryptography ipset iptables acl
           docker.io docker-cli docker-compose git unattended-upgrades)
 
 need_cmd() { command -v "$1" >/dev/null 2>&1; }

@@ -76,39 +76,94 @@ final class SecScan
         }
     }
 
+    /** Only a completed, successful run proves progress. Keep raw errors out of status exports. */
+    public static function health(): array
+    {
+        $health = ['problem' => null];
+        foreach (['ingest' => 600, 'analyse' => 1800] as $kind => $maxAge) {
+            $run = DB::one("SELECT finished_at, stats FROM scan_runs WHERE kind IN (?, 'scan') AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1", [$kind]);
+            $stats = json_dec($run['stats'] ?? null) ?? [];
+            $health[$kind] = $run['finished_at'] ?? null;
+            $health['problem'] ??= match (true) {
+                !$run => "No completed $kind run yet.",
+                isset($stats['error']) => "The last $kind run failed. Check its service log.",
+                time() - strtotime($run['finished_at']) > $maxAge => "No recent completed $kind run.",
+                !empty($stats['sync_error']) => "The last $kind run could not publish to nginx.",
+                !empty($stats['gap']) => 'Security log truncated or rotated beyond the saved cursor.',
+                !empty($stats['invalid_lines']) => 'Security log contains unreadable records.',
+                !empty($stats['backlog_bytes']) => "Security log backlog of {$stats['backlog_bytes']} bytes.",
+                default => null,
+            };
+        }
+        return $health;
+    }
+
     // ---------------------------------------------------------------- reading the log
 
-    /** Read new lines since the cursor; survives log rotation (the rotated file is .1). */
-    private static function lines(): Generator
+    /** Keep the cursor on the rotated file until its last complete record is processed. */
+    private static function lines(int $limit, array &$stats): Generator
     {
-        $f = self::logPath();
+        $file = self::logPath();
         $cur = self::state('cursor') ?? ['inode' => 0, 'offset' => 0];
         clearstatcache();
-        $st = @stat($f);
-        if (!$st) return;
+        $live = @stat($file);
+        if (!$live) throw new RuntimeException('Security log missing or inaccessible');
         $files = [];
-        if ((int)$cur['inode'] !== 0 && (int)$cur['inode'] !== $st['ino']) {
-            $r = @stat("$f.1");
-            if ($r && $r['ino'] === (int)$cur['inode']) $files[] = ["$f.1", (int)$cur['offset']];
-            $files[] = [$f, 0];
-        } else {
-            $files[] = [$f, $st['size'] < (int)$cur['offset'] ? 0 : (int)$cur['offset']];
+        if ($cur['inode'] && $cur['inode'] !== $live['ino']) {
+            $old = @stat("$file.1");
+            if ($old && $old['ino'] === $cur['inode']) $files["$file.1"] = $old;
+            else $stats['gap'] = true;
         }
-        $n = 0;
-        foreach ($files as [$path, $off]) {
-            $h = @fopen($path, 'r');
-            if (!$h) continue;
-            fseek($h, $off);
-            while ($n < self::MAX_LINES && ($line = fgets($h)) !== false) {
-                if (!str_ends_with($line, "\n")) break;   // a line being written
-                $n++;
-                $d = json_decode($line, true);
-                if (is_array($d) && isset($d['ip'], $d['t'])) yield $d;
-                $off = ftell($h);
-            }
-            if ($path === $f) self::setState('cursor', ['inode' => $st['ino'], 'offset' => $off]);
-            fclose($h);
+        $files[$file] = $live;
+        foreach ($files as $path => $st) {
+            $h = @fopen($path, 'rb');
+            if (!$h) throw new RuntimeException('Cannot read security log');
+            try {
+                $actual = fstat($h);
+                if (!$actual || $actual['ino'] !== $st['ino']) throw new RuntimeException('Security log rotated during open, retry required');
+                $off = $cur['inode'] === $st['ino'] ? $cur['offset'] : 0;
+                if ($actual['size'] < $off) { $stats['gap'] = true; $off = 0; }
+                if (fseek($h, $off) !== 0) throw new RuntimeException('Cannot seek in security log');
+                while ($limit > 0) {
+                    $line = fgets($h);
+                    if ($line === false) {
+                        if (!feof($h)) throw new RuntimeException('Security log read failed');
+                        break;
+                    }
+                    if (!str_ends_with($line, "\n")) {
+                        if ($path === $file || $actual['mtime'] > time() - 60) break;
+                        // An abandoned partial record at the end of a rotated
+                        // file must not prevent ingestion of the live file.
+                        $stats['invalid_lines']++;
+                        $off = ftell($h);
+                        if ($off === false) throw new RuntimeException('Cannot locate security log cursor');
+                        break;
+                    }
+                    $limit--;
+                    $d = json_decode($line, true);
+                    if (is_array($d) && isset($d['ip'], $d['t'])) yield $d;
+                    else $stats['invalid_lines']++;
+                    $off = ftell($h);
+                    if ($off === false) throw new RuntimeException('Cannot locate security log cursor');
+                }
+                self::setState('cursor', ['inode' => $st['ino'], 'offset' => $off]);
+                $end = fstat($h);
+                if (!$end || $end['size'] < $off) throw new RuntimeException('Security log changed during read');
+                $stats['backlog_bytes'] = $end['size'] - $off;
+                if ($stats['backlog_bytes'] || !$limit) {
+                    if ($path !== $file) $stats['backlog_bytes'] += $live['size'];
+                    return;
+                }
+            } finally { fclose($h); }
         }
+    }
+
+    /** Defence in depth for records written before the nginx log format changed. */
+    private static function logPathOnly(string $uri): string
+    {
+        $path = strtolower(rawurldecode(explode('?', $uri, 2)[0]));
+        if (preg_match('~/(?:\.pspm/)+access(?:/|$)~', $path)) return '/.pspm/access/redacted';
+        return mb_strcut(mb_scrub(str_replace(["\0", '|'], ['', '%7c'], $path)), 0, 200);
     }
 
     public static function tags(string $path): array
@@ -119,13 +174,27 @@ final class SecScan
     }
 
     /** Ingest: fast blocks, activity, trust, behaviour features, attack paths. */
-    public static function ingest(): array
+    public static function ingest(int $limit = self::MAX_LINES): array
+    {
+        // Commit the cursor, aggregates and decisions together. Retry publication
+        // independently, even if there are no new events on the next invocation.
+        $stats = DB::tx(fn() => self::ingestBatch($limit));
+        if (self::state('publish_pending')) {
+            $result = State::publish('blocked', 'trusted', 'traps');
+            if ($result['ok']) DB::q("DELETE FROM scan_state WHERE key = 'publish_pending'");
+            else $stats['sync_error'] = true;
+        }
+        return $stats;
+    }
+
+    private static function ingestBatch(int $limit): array
     {
         $act = $beh = $paths = $trust = [];
         $fastBlocks = $trapHits = $shadowHits = $nginxHits = [];
         $lines = 0;
         $clearedLinks = [];
-        foreach (self::lines() as $d) {
+        $stats = ['backlog_bytes' => 0, 'invalid_lines' => 0, 'gap' => false];
+        foreach (self::lines($limit, $stats) as $d) {
             $lines++;
             $ip = (string)$d['ip'];
             if (!IP::valid($ip)) continue;
@@ -138,7 +207,7 @@ final class SecScan
             $decision = ($c = strrpos($out, ',')) !== false ? substr($out, $c + 1) : $out;
             $st = (int)($d['st'] ?? 0);
             $ust = (int)($d['ust'] ?? 0);
-            $path = strtolower(substr((string)($d['nuri'] ?? $d['uri'] ?? '/'), 0, 200));
+            $path = self::logPathOnly((string)($d['nuri'] ?? $d['uri'] ?? '/'));
             $site = (string)($d['site'] ?? '');
             $host = strtolower((string)($d['host'] ?? ''));
             // a tampered or replayed browser challenge counts as denied; its page (403) and an expired one do not (docs/browser-challenge.md §4.8)
@@ -149,8 +218,9 @@ final class SecScan
             // apart and is never evidence against the address (docs/security-hardening.md §1.5)
             $xs = IP::shape((string)($d['sfm'] ?? ''), (string)($d['sfs'] ?? '')) === 'xs';
             $tags = self::tags($path);
+            $at = (float)($d['at'] ?? $ts);
             // fast pass: blocks nginx already placed (a trap-lock is a lock, not a block)
-            if (preg_match('/^trap:(\d+)$/', $out, $m)) { $fastBlocks[$key] = ['trap', "honeypot hit: $host$path (trap {$m[1]})"]; $trapHits[(int)$m[1]] = ($trapHits[(int)$m[1]] ?? 0) + 1; }
+            if (!$xs && preg_match('/^trap:(\d+)$/', $out, $m)) { $fastBlocks[$key] = ['trap', "honeypot hit: $host$path (trap {$m[1]})", $at]; $trapHits[(int)$m[1]] = ($trapHits[(int)$m[1]] ?? 0) + 1; }
             elseif (preg_match('/^trap-(?:shadow|lock|paused):(\d+)/', $out, $m)) {
                 if (!$xs) {
                     $trapHits[(int)$m[1]] = ($trapHits[(int)$m[1]] ?? 0) + 1;
@@ -158,15 +228,12 @@ final class SecScan
                     if (!str_starts_with($out, 'trap-lock')) { $sk = "{$m[1]}|$key|" . gmdate('Y-m-d', $ts); $shadowHits[$sk] = ($shadowHits[$sk] ?? 0) + 1; }
                 }
             }
-            elseif ($out === 'unknown-block') $fastBlocks[$key] = ['unknown-host', 'requests for host names that no site serves'];
+            elseif (!$xs && $out === 'unknown-block') $fastBlocks[$key] = ['unknown-host', 'requests for host names that no site serves', $at];
             // activity per client and hour
             $a = &$act["$key|$hour"];
             $a ??= ['req' => 0, 'denied' => 0, 's404' => 0, 's5xx' => 0, 'unknown' => 0, 'exploits' => 0, 'ust401' => 0, 'bytes' => 0, 'posts' => 0, 'tags' => [], 'paths' => [], 'uas' => [], 'sites' => [], 'out' => [],
                 'xs_req' => 0, 'xs_denied' => 0, 'xs_404' => 0, 'xs_unknown' => 0, 'xs_exploits' => 0, 'xs_trap' => 0];
-            $a['req']++; $a['bytes'] += (int)($d['bs'] ?? 0);
-            if ($st >= 500) $a['s5xx']++;
-            if ($ust === 401 || $ust === 403) $a['ust401']++;
-            if (($d['m'] ?? '') === 'POST') $a['posts']++;
+            $a['req']++;
             if ($xs) {
                 $a['xs_req']++;
                 if ($denied) $a['xs_denied']++;
@@ -175,6 +242,10 @@ final class SecScan
                 if ($tags && !$unknown) $a['xs_exploits']++;
                 if (str_starts_with($out, 'trap-lock')) $a['xs_trap']++;
             } else {
+                $a['bytes'] += (int)($d['bs'] ?? 0);
+                if ($st >= 500) $a['s5xx']++;
+                if ($ust === 401 || $ust === 403) $a['ust401']++;
+                if (($d['m'] ?? '') === 'POST') $a['posts']++;
                 if ($denied) $a['denied']++;
                 if ($st === 404) $a['s404']++;
                 if ($unknown) $a['unknown']++;
@@ -184,9 +255,9 @@ final class SecScan
             }
             $ua = substr((string)($d['ua'] ?? ''), 0, 150);
             if (!$xs && (count($a['uas']) < 5 || isset($a['uas'][$ua]))) $a['uas'][$ua] = ($a['uas'][$ua] ?? 0) + 1;
-            if ($site !== '') $a['sites'][$site] = true;
-            $a['out'][$decision ?: '-'] = ($a['out'][$decision ?: '-'] ?? 0) + 1;
-            if ($decision !== $out) { $tp = explode(':', $out, 2)[0]; $a['out'][$tp] = ($a['out'][$tp] ?? 0) + 1; }   // e.g. trap-shadow, next to the decision
+            if (!$xs && $site !== '') $a['sites'][$site] = true;
+            if (!$xs) $a['out'][$decision ?: '-'] = ($a['out'][$decision ?: '-'] ?? 0) + 1;
+            if (!$xs && $decision !== $out) { $tp = explode(':', $out, 2)[0]; $a['out'][$tp] = ($a['out'][$tp] ?? 0) + 1; }   // e.g. trap-shadow, next to the decision
             unset($a);
             // trust registry: authorised by certificate or sign-in, on every site it happened on in this batch (plan §15.2, docs/security-hardening.md §5)
             if ($decision === 'cert' && !empty($d['fp'])) { $trust[$key]['source'] = 'cert:' . $d['fp']; $trust[$key]['scopes'][$site !== '' ? $site : '*'] = true; }
@@ -200,16 +271,16 @@ final class SecScan
             if (!empty($d['user'])) $actors[] = ['user', strtolower((string)$d['user'])];
             if ($out === 'cleared' && $site !== '') {
                 $ck = "$site|$key";
-                $clearedLinks[$ck] ??= (string)(DB::val('SELECT link_id FROM cleared_ips WHERE scope = ? AND ip = ?::cidr', [$site, $key]) ?? '');
+                $clearedLinks[$ck] ??= (string)(DB::val('SELECT min(link_id::text) FROM cleared_ips WHERE scope = ? AND ip = ?::cidr AND (expires_at IS NULL OR expires_at > now()) HAVING count(*) = 1', [$site, $key]) ?? '');
                 if ($clearedLinks[$ck] !== '') $actors[] = ['link', $clearedLinks[$ck]];
             }
             foreach ($actors as [$type, $actor]) {
                 $b = &$beh["$type|$actor|$hour"];
                 $b ??= ['req' => 0, 'bytes' => 0, 'denied' => 0, 's404' => 0, 'ust401' => 0, 'posts' => 0, 'paths' => [], 'p404' => [], 'sites' => [], 'dsites' => [], 'ips' => [], 'uas' => [],
                     'mins' => array_fill(0, 60, 0), 'login401' => [], 'xs_req' => 0];
+                if ($xs) { $b['xs_req']++; unset($b); continue; }   // no detector fires on what another page caused
                 $b['req']++; $b['bytes'] += (int)($d['bs'] ?? 0);
                 $b['mins'][(int)gmdate('i', $ts)]++;
-                if ($xs) { $b['xs_req']++; unset($b); continue; }   // no detector fires on what another page caused
                 if ($denied) $b['denied']++;
                 if ($st === 404) { $b['s404']++; if (count($b['p404']) < 200) $b['p404'][$path] = true; }
                 if ($ust === 401 || $ust === 403) {
@@ -244,11 +315,9 @@ final class SecScan
             }
         }
         // write the aggregates
-        DB::tx(function () use ($act, $beh, $paths) {
-            foreach ($act as $k => $v) { [$ip, $hour] = explode('|', $k); self::merge('ip_activity', ['ip' => $ip, 'hour' => $hour], $v); }
-            foreach ($beh as $k => $v) { [$t, $a, $hour] = explode('|', $k, 3); self::merge('behaviour_hours', ['actor_type' => $t, 'actor' => $a, 'hour' => $hour], $v); }
-            foreach ($paths as $k => $v) { [$h, $p, $day] = explode('|', $k, 3); self::merge('attack_paths', ['host' => $h, 'path' => $p, 'day' => $day], $v); }
-        });
+        foreach ($act as $k => $v) { [$ip, $hour] = explode('|', $k); self::merge('ip_activity', ['ip' => $ip, 'hour' => $hour], $v); }
+        foreach ($beh as $k => $v) { [$t, $a, $hour] = explode('|', $k, 3); self::merge('behaviour_hours', ['actor_type' => $t, 'actor' => $a, 'hour' => $hour], $v); }
+        foreach ($paths as $k => $v) { [$h, $p, $day] = explode('|', $k, 3); self::merge('attack_paths', ['host' => $h, 'path' => $p, 'day' => $day], $v); }
         $days = (int)(Settings::get('trust', [])['authorised_days'] ?? 7);
         foreach ($trust as $cidr => $t) {
             if (IP::isPrivate(explode('/', $cidr)[0])) continue;
@@ -277,20 +346,24 @@ final class SecScan
                    ON CONFLICT (trap_id, ip, day) DO UPDATE SET hits = trap_shadow_hits.hits + excluded.hits', [(int)$tid, $sip, $day, $n, (int)$tid]);
         }
         $blocked = 0;
-        $unblock = 0;
-        foreach ($fastBlocks as $cidr => [$src, $why]) {
+        foreach ($fastBlocks as $cidr => [$src, $why, $at]) {
+            if ($at <= time() - 86400 || DB::val('SELECT 1 FROM block_releases WHERE ip >>= ?::cidr AND released_at >= to_timestamp(?)', [$cidr, $at])) continue;
             $lvl = Blocks::trustLevel(explode('/', $cidr)[0]);
-            if (IP::neverBlocked($cidr) || Blocks::isBlocked($cidr) || $lvl === 'trusted' || $lvl === 'authorised') continue;
+            if (Blocks::isBlocked($cidr)) continue;
+            if (IP::neverBlocked($cidr) || $lvl === 'trusted' || $lvl === 'authorised') {
+                Blocks::release($cidr, $at);
+                continue;
+            }
             // an active trap hit by an address that was an ordinary visitor before: a wrong trap, not an attacker
             // (docs/security-hardening.md §4.2); nginx's own block goes with the next load of the snapshot
-            if ($src === 'trap' && preg_match('/\(trap (\d+)\)$/', $why, $tm) && Traps::ordinaryBefore($cidr)) { Traps::falseTrap((int)$tm[1], $cidr); $unblock++; continue; }
+            if ($src === 'trap' && preg_match('/\(trap (\d+)\)$/', $why, $tm) && Traps::ordinaryBefore($cidr)) { Traps::falseTrap((int)$tm[1], $cidr); Blocks::release($cidr, $at); continue; }
             // an address authorised on some sites is blocked in nginx only, which its scoped exemption lifts there (§5)
             Blocks::add($cidr, $src, $why, null, $lvl !== 'scoped', 'system');
             $blocked++;
         }
         foreach ($trapHits as $id => $n) DB::q('UPDATE traps SET hits = hits + ?, last_hit_at = now() WHERE id = ?', [$n, $id]);
-        if ($blocked || $trust || $unblock) State::publish('blocked', 'trusted');
-        return ['lines' => $lines, 'fast_blocks' => $blocked, 'trap_hits' => array_sum($trapHits)];
+        if ($fastBlocks || $trust) self::setState('publish_pending', true);
+        return $stats + ['lines' => $lines, 'fast_blocks' => $blocked, 'trap_hits' => array_sum($trapHits)];
     }
 
     /** Read-modify-write merge of a JSON aggregate row (counters add, sets union). */
@@ -377,7 +450,9 @@ final class SecScan
                 if (is_array($_)) foreach ((array)($h[$k] ?? []) as $x => $n) $sum[$k][$x] = ($sum[$k][$x] ?? 0) + (is_int($n) ? $n : 1);
                 else $sum[$k] += (int)($h[$k] ?? 0);
             }
-            $sum['active_hours'] = count($hours);
+            $sum['req'] = max(0, $sum['req'] - $sum['xs_req']);
+            if (!$sum['req']) continue;
+            $sum['active_hours'] = count(array_filter($hours, fn($h) => ($h['req'] ?? 0) > ($h['xs_req'] ?? 0)));
             $ip = explode('/', $r['ip'])[0];
             if (IP::neverBlocked($r['ip'])) continue;
             $sum['evidence'] = Blocks::evidence(['probes' => $sum['unknown'], 'exploits' => $sum['exploits'], 'denied' => $sum['denied'], 'not_found' => $sum['s404']], $need);
@@ -459,7 +534,7 @@ final class SecScan
                     $ev = array_values(array_filter($subjects, fn($s) => $s['subject'] === $v['subject']))[0] ?? [];
                     $entries[$cidr] = ['v' => $v, 'verdict' => $verdict, 'conf' => $conf, 'ip' => $ip, 'ev' => $ev, 'why' => Blocks::guard($ip, $verdict, $conf)];
                     // a watch verdict locks: the browser challenge on every site until it is solved (docs/security-hardening.md §1.6)
-                    if (!$isNet && $verdict === 'watch' && $conf >= Blocks::minConfidence() && !empty($ai['watch_locks']) && !IP::neverBlocked($cidr)
+                    if (!$isNet && $verdict === 'watch' && Blocks::canEnforce() && $conf >= Blocks::minConfidence() && !empty($ai['watch_locks']) && !IP::neverBlocked($cidr)
                         && !in_array(Blocks::trustLevel($ip), ['trusted', 'authorised'], true)
                         && State::lock(IP::clientKey($ip), (int)$ai['lock_hours'])) {
                         $entries[$cidr]['why'] = 'watch (locked)';
@@ -475,7 +550,7 @@ final class SecScan
                     if ($outcome === null) {
                         $confirmed = $vv && $vv['verdict'] === 'block' && $vv['confidence'] >= Blocks::minConfidence();
                         $outcome = AI::configured('verify') && !$confirmed
-                            ? self::dispute($cidr, $e, $vv, $verifyFailed)   // no automatic block: a finding with a reaction deadline
+                            ? self::dispute($cidr, $e, $vv, $verifyFailed)   // operator review required
                             : Blocks::auto($e['ip'], 'ai', 'AI verdict: ' . mb_substr((string)($e['v']['reason'] ?? ''), 0, 200) . ($vv ? ' (verified)' : ''), $runBlocks);
                     }
                     if ($outcome === 'blocked') $stats['blocked']++;
@@ -494,7 +569,8 @@ final class SecScan
         }
         $stats['behaviour'] = Behaviour::analyse($runBlocks, $runNow);   // findings every 12 h by default, deadlines every round
         $stats['traps'] = Traps::maintain($runNow);
-        State::publish('blocked', 'trusted', 'cleared', 'traps', 'meta');
+        DB::q("DELETE FROM block_releases WHERE released_at < now() - interval '1 day'");
+        if (!State::publish('blocked', 'trusted', 'cleared', 'traps', 'meta')['ok']) $stats['sync_error'] = true;
         return $stats;
     }
 
@@ -603,23 +679,22 @@ final class SecScan
 
     /**
      * The models disagree on a block, or the verifier did not answer: no automatic block, but a
-     * finding with the normal reaction deadline (an untrusted address is blocked when nobody reacts).
+     * finding requiring an explicit decision.
      */
     private static function dispute(string $cidr, array $e, ?array $vv, bool $failed): string
     {
         $outcome = $failed || !$vv ? 'not verified' : 'disputed';
         if (DB::val("SELECT 1 FROM risk_findings WHERE actor_type = 'ip' AND actor = ? AND pattern = 'ai_disputed' AND status = 'open'", [$cidr])) return $outcome;
         $ai = AI::settings();
-        $deadline = gmdate('c', time() + 3600 * (int)$ai['reaction_hours']);
         $evidence = ['main' => ['model' => $ai['model'], 'verdict' => $e['verdict'], 'confidence' => $e['conf'], 'reason' => (string)($e['v']['reason'] ?? '')],
             'verifier' => $vv ? ['model' => AI::model('verify')['model']] + $vv : ['error' => 'no answer from the verification model']];
         $id = (int)DB::val("INSERT INTO risk_findings (actor_type, actor, pattern, class, risk, confidence, authorised, status, deadline, evidence, ai)
-            VALUES ('ip', ?, 'ai_disputed', 'risky', ?, ?, false, 'open', ?, ?::jsonb, ?::jsonb) RETURNING id",
-            [$cidr, (int)round(100 * $e['conf']), $e['conf'], $deadline, json_enc($evidence), json_enc($e['v'])]);
+            VALUES ('ip', ?, 'ai_disputed', 'risky', ?, ?, false, 'open', NULL, ?::jsonb, ?::jsonb) RETURNING id",
+            [$cidr, (int)round(100 * $e['conf']), $e['conf'], json_enc($evidence), json_enc($e['v'])]);
         Notify::event('findings', ($outcome === 'disputed' ? 'AI models disagree' : 'Block not verified') . " — address $cidr",
             "Finding #$id: the main model wants to block $cidr (" . $e['verdict'] . ', ' . round($e['conf'], 2) . '): ' . ($e['v']['reason'] ?? '') . "\n"
             . ($vv ? "The verification model says {$vv['verdict']} (" . round($vv['confidence'], 2) . "): {$vv['reason']}" : 'The verification model did not answer.')
-            . "\n\nNobody reacted: the address is blocked at " . fmt_time($deadline, 'Y-m-d H:i') . '. React on Security → Behaviour.', "finding:$id");
+            . "\n\nNo automatic block. Review this case on Security → Behaviour.", "finding:$id");
         return $outcome;
     }
 }

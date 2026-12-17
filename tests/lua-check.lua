@@ -28,6 +28,7 @@ eq(pspm.net_key("2001:db8:1:2:3:4:5:6", 48), "2001:db8:1:0::/48", "net key: IPv6
 local function fake_dict()
     local store = {}
     return {
+        safe_set = function(self, ...) return self:set(...) end,
         set = function(_, k, v, ttl) store[k] = { v = v, ttl = ttl }; return true end,
         safe_add = function(self, k, v, ttl)
             if store[k] then return nil, "exists" end
@@ -51,7 +52,7 @@ ngx.time = os.time
 local dir = os.tmpname(); os.remove(dir); os.execute("mkdir -p " .. dir)
 local now = os.time()
 local f = assert(io.open(dir .. "/blocked.tsv", "w"))
-f:write("# pspm snapshot blocked\n# serial 7\n# lens4 32\n",
+f:write("# pspm snapshot blocked\n# serial 7\n# entries 9\n# lens4 32\n",
     "198.51.100.1/32\t" .. (now + 3600) .. "\tfw\n", "198.51.100.1/32\t" .. (now + 86400) .. "\tnginx\n",     -- fw first
     "198.51.100.2/32\t" .. (now + 86400) .. "\tnginx\n", "198.51.100.2/32\t" .. (now + 3600) .. "\tfw\n",     -- nginx first
     "198.51.100.3/32\t" .. (now - 10) .. "\tfw\n", "198.51.100.3/32\t" .. (now + 86400) .. "\tnginx\n",       -- the firewall phase is over

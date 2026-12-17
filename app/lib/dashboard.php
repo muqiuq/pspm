@@ -138,11 +138,14 @@ final class Dashboard
     private static function blocks(string $role, array $c): array
     {
         $fw = $c['fw'];
-        $problem = Status::firewallProblem($fw);
+        $ns = State::nginxStatus();
+        $problem = Status::firewallProblem($fw) ?? State::problem($ns);
         $set = fn(string $s) => ($n = $fw['sets'][$s] ?? 0) === -1 ? null : (int)$n;   // null: not loaded
-        $f = ['active_in_nginx' => (int)DB::val('SELECT count(*) FROM blocks WHERE expires_at > now()'),
+        $f = ['active_in_nginx' => $ns['loaded']['blocked']['count'] ?? null,
+            'pending_in_nginx' => $ns['loaded']['pending']['count'] ?? null,
+            'configured_blocks' => (int)DB::val('SELECT count(*) FROM blocks WHERE expires_at > now()'),
             'firewall' => $fw ? ['pspm-block4' => $set('pspm-block4'), 'pspm-block6' => $set('pspm-block6')] : null, 'firewall_problem' => $problem];
-        $lines = ["{$f['active_in_nginx']} active in nginx", $fw ? implode(' + ', array_map(fn($n) => $n ?? 'not loaded', $f['firewall'])) . ' in the firewall' : 'Firewall state: no report from the agent yet'];
+        $lines = ["{$f['configured_blocks']} configured, " . ($f['active_in_nginx'] ?? 'unknown') . ' loaded in nginx, ' . ($f['pending_in_nginx'] ?? 'unknown') . ' pending', $fw ? implode(' + ', array_map(fn($n) => $n ?? 'not loaded', $f['firewall'])) . ' in the firewall' : 'Firewall state: no report from the agent yet'];
         if ($problem) $lines[] = $problem;
         return self::tile('Blocks', $problem ? 'red' : ($fw ? 'green' : 'grey'), $f, $lines, '', null, $problem ? [$problem] : []);
     }
@@ -168,24 +171,21 @@ final class Dashboard
         $ai = AI::settings();
         $scan = Settings::get('scan', []);
         // two parts: reading the log (every minute) and the analysis (every 4 minutes, may run long with slow models)
-        $run = DB::one("SELECT started_at FROM scan_runs WHERE kind IN ('ingest', 'scan') ORDER BY id DESC LIMIT 1");
+        $health = SecScan::health();
         $analysis = DB::one("SELECT started_at, finished_at FROM scan_runs WHERE kind IN ('analyse', 'scan') ORDER BY id DESC LIMIT 1");
-        $runAge = $run ? time() - strtotime($run['started_at']) : null;
-        $analysisAge = $analysis ? time() - strtotime($analysis['started_at']) : null;
-        if ($analysisAge !== null && $analysisAge > 1800) $runAge = max((int)$runAge, 601);   // an analysis stuck for 30 minutes counts as a problem
         // breakers per source (docs/security-hardening.md §3.1): the decisions turn the tile red, the others amber
         $paused = [];
         foreach (Blocks::BREAKER_GROUPS as $g => $label) if ($p = Blocks::paused($g)) $paused[$g] = $p;
         $breaker = isset($paused['decisions']);
-        $f = ['mode' => $ai['mode'], 'ai_model' => AI::configured() ? $ai['model'] : null, 'log_read_at' => self::iso($run['started_at'] ?? null),
-            'analysis_at' => self::iso($analysis['started_at'] ?? null), 'analysis_running' => $analysis && $analysis['finished_at'] === null,
+        $f = ['mode' => $ai['mode'], 'ai_model' => AI::configured() ? $ai['model'] : null, 'log_read_at' => self::iso($health['ingest']),
+            'analysis_at' => self::iso($health['analyse']), 'analysis_running' => $analysis && $analysis['finished_at'] === null,
             'blocks_24h' => (int)DB::val("SELECT count(*) FROM block_history WHERE created_by = 'system' AND created_at > now() - interval '24 hours'"),
             'breaker_tripped' => $breaker, 'breakers' => array_map(fn($p) => ['at' => $p['at'] ?? null, 'until' => $p['until'] ?? null, 'trips' => (int)($p['trips'] ?? 1)], $paused)];
         $lines = ["Mode: {$f['mode']} · AI: " . ($f['ai_model'] ?? 'off'),
-            'Log read: ' . ($run ? ago($run['started_at']) : 'never') . ' · analysis: '
+            'Log read: ' . ($health['ingest'] ? ago($health['ingest']) : 'never') . ' · analysis: '
             . ($analysis ? ($f['analysis_running'] ? 'running since ' . ago($analysis['started_at']) : ago($analysis['started_at'])) : 'never'),
             "Blocks in 24 h: {$f['blocks_24h']}"];
-        $pauseLines = [];
+        $pauseLines = $health['problem'] ? [$health['problem']] : [];
         foreach ($paused as $g => $p) {
             $pauseLines[] = 'Circuit breaker: ' . Blocks::BREAKER_GROUPS[$g] . ' paused until ' . (empty($p['until']) ? 'an admin resets it' : fmt_time($p['until'], 'H:i'));
         }
@@ -194,9 +194,8 @@ final class Dashboard
         if ($oneModel) $pauseLines[] = 'AI blocks rest on one model: set a verification model (Settings → Models)';
         $f['one_model'] = $oneModel;
         array_push($lines, ...$pauseLines);
-        $stale = $runAge === null || $runAge > 600;
-        return self::tile('Security scan', $breaker ? 'red' : ($stale || $paused || $oneModel ? 'amber' : 'green'), $f, $lines, '/security', 'get_security',
-            $pauseLines ?: ($stale ? [$lines[1]] : []));
+        return self::tile('Security scan', $breaker || $health['problem'] ? 'red' : ($paused || $oneModel ? 'amber' : 'green'),
+            $f, $lines, '/security', 'get_security', $pauseLines);
     }
 
     private static function behaviour(string $role, array $c): array

@@ -594,7 +594,7 @@ another.
 | Name | unique |
 | Servers | `host:port`, weight, *backup*, `max_fails` / `fail_timeout` (passive health) |
 | Protocol | `http` / `https` |
-| TLS verification | *off* / *system CAs* / *custom CA* (PEM pasted in the UI) |
+| TLS verification | *system CAs* by default for new backends, *custom CA* (PEM pasted in the UI) or explicit *off* |
 | TLS name | SNI and verify name (`proxy_ssl_name`) |
 | Keepalive | idle connections kept to the upstream |
 | Response header buffer | 16 (default) / 32 / 64 / 128 KB (`proxy_buffer_size`, with `proxy_buffers` and `proxy_busy_buffers_size` derived so that `nginx -t` accepts them). Larger headers than the buffer make nginx answer 502 and log *upstream sent too big header* (large cookies, long CSP headers, SSO tokens). A property of the application, so it is set on the backend and applies to every site and route that uses it. nginx's own default is one memory page (4 KB); PSPM sets 16 KB in `http.conf`. |
@@ -986,7 +986,10 @@ services:
 ```
 
 - The app connects with `pgsql:host=/run/pspm/postgres;dbname=pspm` and a password
-  (scram-sha-256) from `/etc/pspm/db.env` (`root:pspm 0640`).
+  (scram-sha-256) from `/etc/pspm/db.env` (`root:pspm 0640`). The role `pspm_runtime`
+  can write application data and read the migration version. The owner credential lives
+  in `/etc/pspm/db-admin.env` (`root:root 0600`). The installer passes it to migrations
+  over stdin and rotates the former shared password on upgrade.
 - No TCP port is published, so Docker adds no rules for it. `tmpfiles.d` recreates the
   socket directory at boot.
 
@@ -1055,12 +1058,12 @@ the address they open it from for that site.
 | Option | Values |
 |---|---|
 | Site | one site; only sites whose policy contains *cleared* are offered; or the admin UI (below) |
-| Grant | how long a visit clears the address: 1 h … 90 days, or permanent |
-| Link validity | until a date or until revoked; optional maximum number of uses |
+| Grant | 1 hour by default, up to 90 days or permanent |
+| Link validity | One use through the end of tomorrow UTC by default. Both limits can be cleared explicitly. |
 | After the grant | the site's start page, or a path on the same site (so there is no open redirect) |
 | Label | who it is for |
 
-**The link lives on the site's own host name:** `https://<site host>/.pspm/access/<uuid>`.
+**The link lives on the site's own host name:** `https://<site host>/.pspm/access/<token>`.
 It is HTTPS only and public, with at most 30 requests per minute per address. The
 `/.pspm/` prefix is reserved (§7.6) and answered by PSPM's fixed access-link script, never
 by the backend.
@@ -1077,8 +1080,9 @@ Visiting the link:
 2. The address (IPv4 address, IPv6 `/64`) is cleared **for this site** for the grant
    time. If the address is blocked in nginx, the block stays for every other site; on
    this site the clearance takes precedence (§7.5).
-3. The address becomes *authorised* (§15.2). That puts it in the firewall's web allow
-   set, which opens only the web ports (§14.2), never SSH.
+3. Each clearance carries its own site, link and expiry. It supplies a web-port
+   exemption in the firewall (§14.2) for as long as the grant is active. nginx checks
+   the site. Revoking one link leaves any other grants intact.
 4. A confirmation page is shown, or the redirect to the chosen path follows.
 
 *Access* lists links per site (use count, last use, addresses) and cleared addresses per
@@ -1119,12 +1123,12 @@ the `$pspm_site` nginx checks.
   affected snapshot files into `/var/lib/pspm/state/`:
   - one file per list: `cleared` (keyed by site and address), `banned`, `certs`,
     `blocked`, `traps`, `trusted`, plus `blocklists/`
-  - each written atomically (temp file + rename) and carrying a serial number
+  - each core snapshot written atomically (temp file + rename) with a serial and row count
 
   Then it calls the loopback-only `/pspm-sync`.
-- nginx rebuilds its shared dicts from the files **in place**: it sets the new keys,
-  then deletes the stale ones. No grant goes missing during a sync. Expiry is enforced
-  by dict TTLs.
+- nginx checks snapshot metadata before loading rows and removes stale entries after
+  the new keys fit. Temporary trap and unknown-host decisions stay in a separate
+  dictionary until publication, explicit release or a 24-hour timeout.
 - nginx loads the files at every start and reload. It therefore starts with the last
   published state even if PHP or the DB is down.
 - The agent reads the same directory for the firewall (§14.3).
@@ -1470,7 +1474,7 @@ iptables -I INPUT 1 -j PSPM-INPUT
 
 Triggered by a systemd `.path` unit on `/var/lib/pspm/state/`, plus a 60-s timer.
 
-1. **Read** the snapshots `blocked`, `trusted`, `cleared` and `blocklists/*`, plus
+1. **Read** the snapshots `blocked`, `banned`, `trusted`, `cleared` and `blocklists/*`, plus
    `/etc/pspm/never-block`, `/etc/pspm/webports` and the peer addresses of **logged-in**
    SSH sessions (`loginctl`). Logged-in sessions are authenticated; a TCP connection from
    a brute-forcer does not count. Those peers stay allowed for 1 h after logout.
@@ -1484,10 +1488,17 @@ Triggered by a systemd `.path` unit on `/var/lib/pspm/state/`, plus a 60-s timer
    - never a never-blocked range (dropped again here, as defence in depth)
 3. **Cap** each set at its `maxelem`, so a log flood or a huge list cannot exhaust
    memory.
-4. **Build** a fresh set, `ipset swap` it with the live one (atomic), destroy the old.
+4. **Compare actual kernel membership** before reusing a set. Rebuild at boot or on
+   drift, swap the new set into place and verify it. Sets above 65,536 entries whose
+   content did not change are compared member by member every 15 minutes, and by the
+   kernel's entry count in between (reading back a million entries costs about half a
+   second). A missing or malformed denial snapshot raises an error. The agent keeps
+   unexpired entries from the last valid input. Without one, the block sets as the kernel
+   holds them stand in and are kept as that input. Nothing is unblocked, and the other
+   denial snapshot's new blocks still load.
 5. **Repair** the chain and the jump if either is missing or no longer first in `INPUT`.
-6. **Report** to `status/firewall.json`: entries per set, per-rule packet counters, a
-   heartbeat.
+6. **Report** expected and observed membership counts, errors, packet counters and a
+   heartbeat in `status/firewall.json`.
 
 ### 14.4 What goes into which set
 
@@ -1594,15 +1605,16 @@ sections below, it wins.
 - **Security log:** nginx writes one JSON line per request to
   `/var/log/nginx/pspm-security.log`:
   - time, client address, host, server, port, method
-  - raw and normalised URI, status, upstream status
+  - path with access tokens redacted and query parameters omitted, status, upstream status
   - TLS version, client-certificate result and fingerprint, LAN flag, User-Agent
   - request length, bytes sent, request time, upstream response time
   - the policy outcome, the access-link grant used, the sign-in result and user
 
   Never logged: cookies, auth headers, bodies, referers.
 - **Scan job:** `pspm-secscan.timer` runs every minute as `pspm`.
-  - **Every minute, a fast pass** records trap and unknown-host blocks from the log and
-    publishes them, so the firewall follows within a minute.
+  - **Every minute, a fast pass** commits the cursor, aggregates, trust updates and fast
+    blocks together. It drains the rotated file before switching and retries failed
+    publication without counting the events twice.
   - **Every 4 minutes, a full round** (`SecScan::ANALYSE_SECS`; 5 minutes until 2026-11-30):
     1. read the new lines since the cursor (survives log rotation)
     2. update the trust registry (§15.2)
@@ -1624,7 +1636,10 @@ sections below, it wins.
 | **Authorised** | it presents a valid certificate, uses an access link, or signs in at an OAuth provider | web allow set: web ports only (§14.2) | never on the sites the authorisation happened on; elsewhere judged like any other address, but blocked in nginx only ([security-hardening.md §5](security-hardening.md)) |
 | **Trusted** | an admin adds it (address or CIDR, e.g. a monitoring service) | allow set: every port | never |
 
-Every other address is *untrusted*. An authorisation is per site (`trusted_ips.scopes`;
+A link exemption expires with its clearance. The database keeps one row per
+site, address and link, and the published site entry uses the longest remaining grant.
+
+Every other address is *untrusted*. A sign-in or certificate authorisation is per site (`trusted_ips.scopes`;
 `*` is every site: admin-trusted entries, and entries from before the scopes). The
 `trusted` snapshot carries `authorised:<site>|<site>`, and nginx exempts the address from
 blocks, traps and the challenge lock on those sites only. Authorised actors stay
@@ -1860,7 +1875,12 @@ and its answer. The actions that apply are offered next to it:
 - *block address*
 - *mark as expected*: suppresses this pattern for this actor for 30 days
 
-**No reaction means a block** (decided in review). A *risky* finding about an untrusted
+**Deadlines apply in enforce mode only.** Disagreement or a missing answer from a
+configured verifier requires review. Collect and dry-run modes leave findings open
+without automatic deadlines and never create watch locks. Active traps, unknown-host
+rules, explicit blocks and login bans continue to operate.
+
+An eligible *risky* finding about an untrusted
 address waits for an admin for the **reaction time** (setting, default 24 h). The
 *Behaviour* tile and the finding show the time left. Choosing *block address* or *mark as
 expected* is a reaction. If the time runs out with no reaction, the finding goes through
@@ -1869,7 +1889,7 @@ the missing reaction is the decision. So never-blocked ranges, trust, recent rem
 an admin, *dry-run* and the caps still apply. The block uses the escalating durations,
 and its reason says *risky behaviour, no reaction*. Only an assessed attack on a backend's
 login (*brute force*) goes to the firewall; volume patterns (enumeration, scraping,
-changed behaviour, probing, a disputed AI verdict) and findings nobody assessed are blocked
+changed behaviour, probing) and findings nobody assessed are blocked
 in nginx only ([security-hardening.md §6](security-hardening.md)), as is the immediate
 *attack* block of any other pattern. Findings about authorised or trusted
 actors are never blocked this way. Each finding is mailed when it opens and again 2 h
@@ -1888,7 +1908,7 @@ rolling over 30 days, and findings are kept for one year.
 |---|---|---|
 | Settings, sites, routes, backends, custom backend CAs | ✓ | plain JSON |
 | Revisions (all committed ones) and apply history | ✓ | plain JSON |
-| Access links with their site | ✓ | plain JSON; the UUIDs (bearer tokens) are in the encrypted part |
+| Access links with their site | ✓ | plain metadata with token hashes in the encrypted part |
 | Sign-in providers and per-site sign-in settings | ✓ | plain JSON; client and cookie secrets in the encrypted part |
 | Cleared IPs (per site), bans, blocks, trusted addresses, traps, scan settings | ✓ | plain JSON |
 | Blocklist definitions (not the downloaded lists, which are fetched again) | ✓ | plain JSON; auth headers in the encrypted part |
@@ -1897,7 +1917,7 @@ rolling over 30 days, and findings are kept for one year.
 | Users, roles | ✓ | plain JSON; password hashes and TOTP secrets in the encrypted part |
 | AI API key, SMTP password, custom TLS certificates and keys, backup passphrase | ✓ | encrypted part |
 | History: audit log, activity, verdicts, behaviour findings and baselines, scan runs | ✓ by default; *without history* for a small file | plain JSON |
-| Let's Encrypt certificates, keys, renewal configuration and ACME account; `/etc/pspm/never-block` | **CLI only** (decided in review): `scripts/export.sh --with-tls`, `scripts/import.sh`. The UI can neither read nor write the keys | encrypted part |
+| Active `pspm-*` certificate chains and private keys plus `/etc/pspm/never-block` | **CLI only** (decided in review): `scripts/export.sh --with-tls`, `scripts/import.sh`. The UI can neither read nor write the keys | encrypted part |
 | Never exported | sessions (PSPM's and the sign-in sessions in Redis), nonces, rate-limit counters, caches, `app.key`, DB and Redis passwords, the IP certificate | — |
 
 ### 16.2 Format
@@ -1962,9 +1982,9 @@ rolling over 30 days, and findings are kept for one year.
    - The importing admin's account is never deleted or demoted.
 4. **CLI on a running box:** `scripts/import.sh file.json` (root) runs the same checks,
    shows the preview in the terminal and asks for `IMPORT`. It also restores the TLS
-   material if the file has it: certificates, keys, renewal configuration and ACME
-   account into `/etc/letsencrypt`, plus `never-block`. The UI import skips the TLS part
-   and says so.
+   material if present. It validates matching key pairs, rebuilds the Certbot files
+   locally and restores `never-block`. Source accounts, renewal files and hooks are
+   excluded even from older archives. The UI import skips TLS material.
 5. **Fresh box:** `install.sh --import file.json` installs, restores everything (with TLS
    material if present), commits the imported configuration and applies it in one run.
 

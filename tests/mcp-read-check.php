@@ -30,6 +30,7 @@ const PUBLIC_COLUMNS = [
     'banned_ips'          => ['ip', 'reason', 'expires_at', 'created_at'],
     'behaviour_baselines' => ['actor_type', 'actor', 'data', 'updated_at'],
     'behaviour_hours'     => ['actor_type', 'actor', 'hour', 'data'],
+    'block_releases'      => ['ip', 'released_at'],
     'block_history'       => ['id', 'ip', 'source', 'reason', 'duration_secs', 'created_by', 'created_at', 'removed_at', 'removed_by', 'removed_reason'],
     'blocklist_fetches'   => ['id', 'blocklist_id', 'at', 'http_status', 'entries', 'refused', 'changed', 'accepted', 'error'],
     // url without credentials and query (Redact::url), also in last_status

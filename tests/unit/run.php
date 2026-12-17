@@ -491,6 +491,10 @@ eq($att('null--base', 'site', 'app.example.test'), ['Site app.example.test: rout
 eq($att('base--signin-none', 'site', 'app.example.test'), [], 'attention: sign-in changes are OPENS lines, not attention');
 
 // Firewall problem summary (dashboard, health mail)
+ok(Status::firewallProblem(['sets' => ['pspm-block4' => 0], 'expected_sets' => ['pspm-block4' => 2]]) !== null, 'flag a firewall membership mismatch');
+ok(Status::firewallProblem(['firewall_off' => true]) !== null && Status::firewallProblem(['enforce' => false]) !== null, 'flag disabled firewall enforcement');
+eq(Validate::backend(['name' => 'tls', 'protocol' => 'https', 'servers' => [['addr' => 'app.example.ch:443']]])[0]['tls_verify'], 'system', 'HTTPS verifies by default');
+ok(isset(Validate::backend(['name' => 'tls', 'tls_verify' => 'invalid'])[1]['tls_verify']), 'invalid verification mode is refused');
 eq(Status::firewallProblem(['sets' => ['pspm-block4' => 3], 'errors' => [], 'rules' => ['chain4' => 'ok']]), null, 'no firewall problem');
 ok(str_starts_with((string)Status::firewallProblem(['sets' => ['pspm-allowweb4' => -1, 'pspm-block4' => 1], 'errors' => ['ipset restore pspm-allowweb4: x'], 'rules' => ['chain4' => 'ok']]),
     'The firewall works, but set pspm-allowweb4 could not be loaded'), 'failed set named');

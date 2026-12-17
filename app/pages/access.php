@@ -17,13 +17,17 @@ if (is_post()) {
         $forAdmin = post('site') === 'admin';
         $site = $forAdmin ? null : Model::site((string)post('site'));
         $grant = post('grant') === 'permanent' ? null : Validate::int(post('grant'), 3600, 90 * 86400);
-        $until = trim((string)post('valid_until')) !== '' ? (strtotime((string)post('valid_until') . ' 23:59:59') ?: null) : null;
-        $max = trim((string)post('max_uses')) !== '' ? Validate::int(post('max_uses'), 1, 100000) : null;
+        $date = trim((string)post('valid_until', gmdate('Y-m-d', time() + 86400)));
+        $until = $date !== '' ? strtotime($date . ' 23:59:59 UTC') : null;
+        $uses = trim((string)post('max_uses', '1'));
+        $max = $uses !== '' ? Validate::int($uses, 1, 100000) : null;
         $after = trim((string)post('after', '/')) ?: '/';
         if ($forAdmin && !Auth::can('admin')) flash('Only admins create links to the admin UI.', 'danger');
         elseif ($forAdmin && !$adminLinks) flash('The admin UI does not accept access links: set an admin host name and tick "Access links" under Settings → Admin access, then apply.', 'danger');
         elseif (!$forAdmin && (!$site || !in_array('cleared', $site['access']['conditions'], true))) flash('Choose a site whose policy accepts cleared addresses.', 'danger');
         elseif (post('grant') !== 'permanent' && $grant === null) flash('Choose how long a visit clears the address.', 'danger');
+        elseif ($date !== '' && (!$until || gmdate('Y-m-d', $until) !== $date || $until <= time())) flash('Choose a valid expiry date.', 'danger');
+        elseif ($uses !== '' && $max === null) flash('Choose a valid use limit.', 'danger');
         elseif ($after !== '/' && !Validate::path($after)) flash('The path after the grant must start with / (no spaces, quotes, $).', 'danger');
         elseif (trim((string)post('label')) === '') flash('Give the link a label: who it is for.', 'danger');
         else {
@@ -33,12 +37,13 @@ if (is_post()) {
         }
     } elseif ($a === 'revoke_link' && ($id = Validate::uuid(post('id')))) {
         Access::revokeLink($id);
-        flash('Link revoked; the addresses it cleared are no longer cleared.');
+        flash('Link revoked. Clearances from other links stay valid.');
     } elseif ($a === 'remove_cleared' && ($sid = (post('site') === 'admin' ? 'admin' : Validate::uuid(post('site')))) && ($ip = IP::normCidr((string)post('ip')))) {
-        DB::q('DELETE FROM cleared_ips WHERE scope = ? AND ip = ?::cidr', [$sid, $ip]);
-        Audit::log('cleared.remove', "ip:$ip", ['site' => $sid]);
+        $link = Validate::uuid(post('link'));
+        DB::q('DELETE FROM cleared_ips WHERE scope = ? AND ip = ?::cidr AND link_id IS NOT DISTINCT FROM ?::uuid', [$sid, $ip, $link]);
+        Audit::log('cleared.remove', "ip:$ip", ['site' => $sid, 'link' => $link]);
         State::publish('cleared');
-        flash("$ip is no longer cleared for that site.");
+        flash("Removed this clearance for $ip.");
     } elseif ($a === 'purge') {
         DB::q('DELETE FROM cleared_ips WHERE expires_at < now()');
         DB::q('DELETE FROM banned_ips WHERE expires_at < now()');
@@ -115,9 +120,9 @@ page_start('Access', '/access');
           <?php if ($canAdminLink): ?><option value="admin"><?= h($adminLabel . ' (' . $adminHost . ')') ?></option><?php endif; ?></select></div>
         <div class="col-md-4"><label class="form-label small">For (label)</label><input class="form-control form-control-sm" name="label" placeholder="Anna, laptop"></div>
         <div class="col-md-4"><label class="form-label small">A visit clears the address for</label><select class="form-select form-select-sm" name="grant">
-          <?php foreach ([3600 => '1 hour', 28800 => '8 hours', 86400 => '1 day', 604800 => '7 days', 2592000 => '30 days', 7776000 => '90 days', 'permanent' => 'permanent'] as $k => $v): ?><option value="<?= h($k) ?>" <?= $k === 604800 ? 'selected' : '' ?>><?= h($v) ?></option><?php endforeach; ?></select></div>
-        <div class="col-md-4"><label class="form-label small">Link valid until (optional)</label><input class="form-control form-control-sm" type="date" name="valid_until"></div>
-        <div class="col-md-4"><label class="form-label small">Max. uses (optional)</label><input class="form-control form-control-sm" type="number" name="max_uses" min="1"></div>
+          <?php foreach ([3600 => '1 hour', 28800 => '8 hours', 86400 => '1 day', 604800 => '7 days', 2592000 => '30 days', 7776000 => '90 days', 'permanent' => 'permanent'] as $k => $v): ?><option value="<?= h($k) ?>" <?= $k === 3600 ? 'selected' : '' ?>><?= h($v) ?></option><?php endforeach; ?></select></div>
+        <div class="col-md-4"><label class="form-label small">Link valid until (optional)</label><input class="form-control form-control-sm" type="date" name="valid_until" value="<?= gmdate('Y-m-d', time() + 86400) ?>"></div>
+        <div class="col-md-4"><label class="form-label small">Max. uses (optional)</label><input class="form-control form-control-sm" type="number" name="max_uses" min="1" value="1"></div>
         <div class="col-md-4"><label class="form-label small">Afterwards open path</label><input class="form-control form-control-sm" name="after" value="/"></div>
       </div>
       <div class="mt-2"><button class="btn btn-primary btn-sm">Create link</button></div>
@@ -129,7 +134,7 @@ page_start('Access', '/access');
   <table class="table table-sm small"><thead><tr><th>Site</th><th>Address</th><th>Through</th><th>Until</th><th></th></tr></thead><tbody>
   <?php foreach ($cleared as $c): ?><tr><td><?= h($c['site']) ?></td><td><code><?= h($c['ip']) ?></code></td><td><?= h($c['label'] ?? 'manual') ?></td>
     <td><?= $c['expires_at'] ? h(fmt_time($c['expires_at'])) : 'permanent' ?></td>
-    <td><?= $canEdit ? post_button('/access', 'Remove', ['action' => 'remove_cleared', 'site' => $c['scope'], 'ip' => $c['ip']], 'btn-link btn-sm p-0') : '' ?></td></tr><?php endforeach; ?>
+    <td><?= $canEdit ? post_button('/access', 'Remove', ['action' => 'remove_cleared', 'site' => $c['scope'], 'ip' => $c['ip'], 'link' => $c['link_id'] ?? ''], 'btn-link btn-sm p-0') : '' ?></td></tr><?php endforeach; ?>
   </tbody></table>
   <?= $canEdit ? post_button('/access', 'Purge expired entries', ['action' => 'purge']) : '' ?>
 </div>

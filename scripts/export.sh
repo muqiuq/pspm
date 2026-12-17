@@ -17,14 +17,13 @@ done
 read -r -s -p "Export passphrase (at least 16 characters): " p1; echo
 read -r -s -p "Repeat: " p2; echo
 [[ $p1 == "$p2" ]] || { echo "The passphrases differ." >&2; exit 1; }
-tmp=$(mktemp); chmod 0600 "$tmp"
-if [[ $tls == 1 ]]; then
-    le=$(tar -C /etc/letsencrypt -czf - . 2>/dev/null | base64 -w0)
-    jq -n --arg le "$le" --rawfile nb /etc/pspm/never-block '{letsencrypt: $le, never_block: $nb}' \
-        | runuser -u pspm -- env PSPM_EXPORT_PASSPHRASE="$p1" PSPM_ACTOR="root (${SUDO_USER:-root} via export.sh)" php "$APP/bin/export.php" --tls-stdin "${args[@]}" >"$tmp" || { rm -f "$tmp"; exit 1; }
-else
-    runuser -u pspm -- env PSPM_EXPORT_PASSPHRASE="$p1" PSPM_ACTOR="root (${SUDO_USER:-root} via export.sh)" php "$APP/bin/export.php" "${args[@]}" >"$tmp" || { rm -f "$tmp"; exit 1; }
-fi
-(umask 077; cp "$tmp" "$out"); rm -f "$tmp"
+tmp=$(mktemp) || exit 1
+trap 'rm -f "$tmp"' EXIT
+if [[ $tls == 1 ]]; then args+=(--tls-stdin); fi
+{
+    printf '%s\n' "$p1"
+    if [[ $tls == 1 ]]; then python3 -I "$APP/bin/tls_material.py" export; fi
+} | runuser -u pspm -- env PSPM_ACTOR="root (${SUDO_USER:-root} via export.sh)" php "$APP/bin/export.php" --pass-stdin "${args[@]}" >"$tmp" || exit 1
+install -m 0600 "$tmp" "$out" || exit 1
 log_script "export to $out (tls=$tls)"
 echo "Written: $out ($(du -h "$out" | cut -f1)). Keep it and the passphrase apart."

@@ -25,7 +25,11 @@ final class Status
     /** What the agent's last firewall report says is wrong, in one sentence; null when nothing is. */
     public static function firewallProblem(?array $fw): ?string
     {
-        if (!$fw) return null;
+        if (!$fw) return 'Missing firewall report.';
+        if (!empty($fw['firewall_off']) || ($fw['enforce'] ?? true) === false) return 'Firewall enforcement is disabled.';
+        foreach ($fw['expected_sets'] ?? [] as $name => $expected) {
+            if (($fw['sets'][$name] ?? null) !== $expected) return "Firewall membership mismatch in $name.";
+        }
         $errors = array_values(array_filter((array)($fw['errors'] ?? []), 'is_string'));
         $failed = array_keys(array_filter((array)($fw['sets'] ?? []), fn($n) => $n === -1));
         $broken = array_keys(array_filter((array)($fw['rules'] ?? []), fn($s) => $s === 'error'));

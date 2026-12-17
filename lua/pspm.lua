@@ -96,7 +96,9 @@ end
 
 function _M.banned(ip) return cidr_lookup("banned", ip) end
 function _M.trusted(ip) return cidr_lookup("trusted", ip) end
-function _M.blocked(ip) return cidr_lookup("blocked", ip) end
+function _M.blocked(ip)
+    return ngx.shared.pspm_pending:get(_M.client_key(ip)) or cidr_lookup("blocked", ip)
+end
 
 function _M.cleared(site, key)
     if not site or site == "" then return false end
@@ -225,15 +227,26 @@ end
 -- Block an address in nginx at once (trap hit, unknown-host rule). The scan job records it
 -- within a minute and puts it into the firewall.
 function _M.block_now(ip, why)
-    local len = ip:find(":", 1, true) and 64 or 32
-    local k = net_key(ip, len)
-    if not k then return end
-    ngx.shared.pspm_blocked:set(k, why, 86400)
-    local m = ngx.shared.pspm_meta
-    local fam = len == 64 and "6" or "4"
-    local lens = m:get("blocked:lens" .. fam) or ""
-    if not (("," .. lens .. ","):find("," .. len .. ",", 1, true)) then
-        m:set("blocked:lens" .. fam, lens == "" and tostring(len) or (lens .. "," .. len))
+    -- A snapshot may be older than the request. Only retire this entry after
+    -- publication of a durable block, a dismissal or an explicit removal.
+    local ok, err = ngx.shared.pspm_pending:safe_set(_M.client_key(ip), ngx.now(), 86400)
+    if not ok then ngx.log(ngx.ERR, "pspm: pending ", why, " block: ", err) end
+end
+
+local function reconcile_pending(releases)
+    local pending = ngx.shared.pspm_pending
+    if not pending then return end
+    for _, key in ipairs(pending:get_keys(0)) do
+        local ip = key:gsub("/64$", "")
+        local at = pending:get(key)
+        local resolved = cidr_lookup("blocked", ip)
+        if at and not resolved then
+            for len, values in pairs(releases) do
+                local stamp = values[net_key(ip, len)]
+                if stamp and stamp >= at then resolved = true; break end
+            end
+        end
+        if resolved and at and at == pending:get(key) then pending:delete(key) end
     end
 end
 
@@ -292,18 +305,52 @@ end
 local function read_snapshot(name)
     local f = io.open(state_dir .. "/" .. name .. ".tsv", "r")
     if not f then return nil end
-    local entries, meta = {}, {}
+    local entries, meta, releases = {}, {}, {}
+    local deny = name == "blocked" or name == "banned"
+    local prefixes = { lens4 = {}, lens6 = {} }
     for line in f:lines() do
         if line:sub(1, 1) == "#" then
             local k, v = line:match("^#%s*(%S+)%s+(.*)$")
-            if k then meta[k] = v end
+            if k == "release" then
+                local cidr, len, stamp = v:match("^([%x.:]+/(%d+)) ([%d.]+)$")
+                if cidr and tonumber(len) <= 64 then
+                    releases[tonumber(len)] = releases[tonumber(len)] or {}
+                    releases[tonumber(len)][cidr] = tonumber(stamp)
+                end
+            elseif k then meta[k] = v end
         else
             local key, exp, val = line:match("^([^\t]+)\t(%d+)\t(.*)$")
-            if key then entries[#entries + 1] = { key, tonumber(exp), val } end
+            if not key then f:close(); return nil, "invalid row" end
+            if deny then
+                local addr, bits = key:match("^([%x.:]+)/(%d+)$")
+                local len = tonumber(bits)
+                local v6 = addr and addr:find(":", 1, true)
+                if not addr or len > (v6 and 64 or 32) or net_key(addr, len) ~= key
+                    or (name == "blocked" and val ~= "fw" and val ~= "nginx")
+                    or (name == "banned" and val ~= "login") then
+                    f:close(); return nil, "invalid denial"
+                end
+                prefixes[v6 and "lens6" or "lens4"][len] = true
+            end
+            entries[#entries + 1] = { key, tonumber(exp), val }
         end
     end
     f:close()
-    return entries, meta
+    if meta.pspm ~= "snapshot " .. name or not (meta.serial or ""):match("^%d+$")
+        or ((deny or meta.entries) and tonumber(meta.entries) ~= #entries) then
+        return nil, "incomplete snapshot"
+    end
+    -- Derive the lookup lengths from validated rows. A missing header must
+    -- never make a populated deny list invisible.
+    if deny then
+        for field, lengths in pairs(prefixes) do
+            local order = {}
+            for bits in pairs(lengths) do order[#order + 1] = bits end
+            table.sort(order, function(a, b) return a > b end)
+            meta[field] = table.concat(order, ",")
+        end
+    end
+    return entries, meta, releases
 end
 
 -- Rebuild one dict in place: set the new keys first, then delete the stale ones, so no
@@ -312,8 +359,8 @@ function _M.load(name)
     if name == "certs" then return cert_policy.load(state_dir .. "/certs.tsv") end
     local d = ngx.shared[DICTS[name]]
     if not d then return nil, "no dict" end
-    local entries, meta = read_snapshot(name)
-    if not entries then return nil, "no file" end
+    local entries, meta, releases = read_snapshot(name)
+    if not entries then return nil, meta or "no file" end
     local now = ngx.time()
     local keep, n, skipped, best = {}, 0, 0, {}
     for _, e in ipairs(entries) do
@@ -322,13 +369,14 @@ function _M.load(name)
         -- the longest expiry wins, whatever the order
         local longer = best[key] == nil or (best[key] ~= 0 and (exp == 0 or exp > best[key]))
         if (exp == 0 or exp > now) and longer then
-            local ok, err = d:set(key, val, exp == 0 and 0 or (exp - now))
+            local ok, err = d:safe_set(key, val, exp == 0 and 0 or (exp - now))
             if ok then
                 if not keep[key] then n = n + 1 end   -- keys, not lines
                 keep[key] = true; best[key] = exp
             else skipped = skipped + 1 end
         end
     end
+    if skipped > 0 then return nil, skipped .. " entries did not fit" end
     for _, k in ipairs(d:get_keys(0)) do
         if not keep[k] then d:delete(k) end
     end
@@ -338,7 +386,8 @@ function _M.load(name)
     for k, v in pairs(meta) do
         if k ~= "serial" and k ~= "generated" and k ~= "pspm" then m:set(name .. ":" .. k, v) end
     end
-    return n, skipped > 0 and (skipped .. " entries did not fit") or nil
+    if name == "blocked" then reconcile_pending(releases) end
+    return n
 end
 
 local function load_snapshots()
@@ -349,6 +398,8 @@ local function load_snapshots()
             out[name] = cert_policy.status()
             out[name].error = err
         else
+            local m = ngx.shared.pspm_meta
+            if err then m:set(name .. ":error", err) else m:delete(name .. ":error") end
             out[name] = { count = n, error = err, serial = ngx.shared.pspm_meta:get(name .. ":serial") }
         end
     end
@@ -389,8 +440,10 @@ function _M.status()
     local out = {}
     local m = ngx.shared.pspm_meta
     for name in pairs(DICTS) do
-        out[name] = { serial = m:get(name .. ":serial"), count = m:get(name .. ":count") }
+        out[name] = { serial = m:get(name .. ":serial"), count = m:get(name .. ":count"), error = m:get(name .. ":error") }
     end
+    out.blocked.count = #ngx.shared.pspm_blocked:get_keys(0)
+    out.pending = { count = #ngx.shared.pspm_pending:get_keys(0) }
     out.certs = cert_policy.status()
     out.locks = { count = _M.locks() }
     return out

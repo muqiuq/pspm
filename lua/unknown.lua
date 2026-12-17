@@ -19,9 +19,10 @@ if (tonumber(cfg:get("unknown_pause_until") or "0") or 0) > ngx.time() then retu
 if threshold > 0 then
     local window = tonumber(cfg:get("unknown_window") or "3600") or 3600
     local key = pspm.client_key(ip)
-    local n = ngx.shared.pspm_unknown:incr(key, 1, 0, window)
+    local cross_site = pspm.shape() == "xs"
+    local n = ngx.shared.pspm_unknown:incr(cross_site and key .. "|xs" or key, 1, 0, window)
     if n and n >= threshold then
-        if pspm.shape() == "xs" then
+        if cross_site then
             -- a browser following another site's page: the challenge lock, never a block (docs/security-hardening.md §1.4)
             pspm.lock(key)
             var.pspm_outcome = "unknown-lock"

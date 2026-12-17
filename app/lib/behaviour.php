@@ -28,6 +28,7 @@ final class Behaviour
         foreach (DB::all('SELECT actor_type, actor, hour, data FROM behaviour_hours WHERE hour > now() - make_interval(hours => ?)', [$hours]) as $r) {
             $k = $r['actor_type'] . '|' . $r['actor'];
             $d = json_dec($r['data']);
+            if (empty($d['req'])) continue;
             $o = &$out[$k];
             $o ??= ['type' => $r['actor_type'], 'actor' => $r['actor'], 'req' => 0, 'bytes' => 0, 'denied' => 0, 's404' => 0, 'ust401' => 0, 'posts' => 0,
                 'paths' => [], 'p404' => [], 'sites' => [], 'dsites' => [], 'ips' => [], 'uas' => [], 'login401' => [], 'hours' => [], 'max_hour_req' => 0, 'regular' => 0];
@@ -63,6 +64,7 @@ final class Behaviour
         foreach ($rows as $r) {
             $k = $r['actor_type'] . '|' . $r['actor'];
             $d = json_dec($r['data']);
+            if (empty($d['req'])) continue;
             $b[$k]['type'] = $r['actor_type']; $b[$k]['actor'] = $r['actor'];
             $b[$k]['req'][] = (int)($d['req'] ?? 0);
             $b[$k]['hours'][(int)gmdate('G', strtotime($r['hour']))] = true;
@@ -154,6 +156,7 @@ final class Behaviour
             $st['next_search'] = gmdate('c', $next);
         }
         self::deadlines($runBlocks, $st);
+        self::remindDisputes($st);
         return $st;
     }
 
@@ -286,11 +289,12 @@ final class Behaviour
                     if (isset($toVerify[$i])) $assessment['verifier'] = $vv ?? ['error' => $verifyFailed ? 'no answer from the verification model' : 'not in the answer'];
                     // only an attack on a backend's login goes to the firewall; volume patterns stay in nginx (docs/security-hardening.md §6)
                     if ($why === null && $ok && Blocks::auto($ip, 'behaviour', self::PATTERNS[$c['pattern']] . ' (attack' . ($vv ? ', verified' : '') . ')', $runBlocks, $c['pattern'] === 'brute_force') === 'blocked') { $status = 'blocked'; $st['blocked']++; }
-                    elseif ($why !== null || $conf === null || !$ok) $deadline = gmdate('c', time() + 3600 * (int)$ai['reaction_hours']);
+                    elseif ($ok && ($why !== null || $conf === null)) $deadline = gmdate('c', time() + 3600 * (int)$ai['reaction_hours']);
                 } else {
                     $deadline = gmdate('c', time() + 3600 * (int)$ai['reaction_hours']);
                 }
             }
+            if ($deadline && !Blocks::canEnforce()) $deadline = null;
             $id = (int)DB::val('INSERT INTO risk_findings (actor_type, actor, pattern, class, risk, confidence, authorised, status, deadline, evidence, ai)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb) RETURNING id',
                 [$c['type'], $c['actor'], $c['pattern'], $class, $risk, $conf, $auth, $status, $deadline, json_enc($c['evidence']), $assessment ? json_enc($assessment) : null]);
@@ -305,10 +309,34 @@ final class Behaviour
         }
     }
 
+    /** Escalate unanswered verification cases once, without scheduling enforcement. */
+    private static function remindDisputes(array &$st): void
+    {
+        $hours = (int)AI::settings()['reaction_hours'];
+        $pending = DB::all("SELECT id, actor FROM risk_findings WHERE status = 'open' AND deadline IS NULL
+            AND (pattern = 'ai_disputed' OR jsonb_exists(ai, 'verifier'))
+            AND NOT jsonb_exists(notified, 'review') AND created_at <= now() - make_interval(hours => ?)", [$hours]);
+        foreach ($pending as $f) {
+            Notify::event('findings', "Review still needed for {$f['actor']}",
+                "Finding #{$f['id']} has been open for at least $hours hours. Review the evidence on Security → Behaviour. No automatic block is scheduled.",
+                "finding:{$f['id']}:review");
+            DB::q("UPDATE risk_findings SET notified = notified || '{\"review\": true}'::jsonb WHERE id = ?", [$f['id']]);
+            $st['reminders']++;
+        }
+    }
+
     /** Reminders 2 h before the deadline, blocks when it has passed (plan §15.7). */
     private static function deadlines(int &$runBlocks, array &$st): void
     {
         foreach (DB::all("SELECT * FROM risk_findings WHERE status = 'open' AND deadline IS NOT NULL") as $f) {
+            $assessment = json_dec($f['ai']) ?? [];
+            $v = $assessment['verifier'] ?? [];
+            $review = $f['pattern'] === 'ai_disputed' || (array_key_exists('verifier', $assessment)
+                && (($v['class'] ?? '') !== 'attack' || ($v['confidence'] ?? 0) < Blocks::minConfidence()));
+            if ($review || !Blocks::canEnforce()) {
+                DB::q("UPDATE risk_findings SET deadline = NULL, note = 'Operator review required', updated_at = now() WHERE id = ?", [$f['id']]);
+                continue;
+            }
             $left = strtotime($f['deadline']) - time();
             $n = json_dec($f['notified']) ?? [];
             if ($left > 0 && $left <= 7200 && empty($n['reminder'])) {
@@ -319,7 +347,11 @@ final class Behaviour
             }
             if ($left <= 0) {
                 $ip = explode('/', $f['actor'])[0];
-                $why = Blocks::guard($ip, 'block', 1.0, false);   // the missing reaction is the decision
+                $why = Blocks::guard($ip, 'block', 1.0, false);
+                if ($why === 'only cross-site requests') {
+                    DB::q("UPDATE risk_findings SET deadline = NULL, note = 'No independent evidence', updated_at = now() WHERE id = ?", [$f['id']]);
+                    continue;
+                }
                 // the firewall only for an assessed attack on a backend's login; volume patterns and findings nobody
                 // assessed stay in nginx (docs/security-hardening.md §6)
                 $fw = $f['pattern'] === 'brute_force' && $f['confidence'] !== null;

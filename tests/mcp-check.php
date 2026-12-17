@@ -90,9 +90,14 @@ function lastCall(): array { return DB::one('SELECT * FROM mcp_calls ORDER BY id
 function failures(): int { return (int)DB::val("SELECT count(*) FROM login_failures WHERE username = 'mcp token'"); }
 function moveBack(string $id, string $interval): void
 {
-    DB::pdo()->exec('ALTER TABLE mcp_tokens DISABLE TRIGGER mcp_tokens_fixed_lifetime');
-    DB::q("UPDATE mcp_tokens SET created_at = created_at - ?::interval, expires_at = expires_at - ?::interval WHERE id = ?", [$interval, $interval, $id]);
-    DB::pdo()->exec('ALTER TABLE mcp_tokens ENABLE TRIGGER mcp_tokens_fixed_lifetime');
+    // Only this fixture needs the table owner to move an immutable timestamp.
+    static $owner;
+    $owner ??= new PDO(getenv('PSPM_DB_DSN'), 'pspm', trim((string)fgets(STDIN)));
+    $owner->beginTransaction();
+    $owner->exec('ALTER TABLE mcp_tokens DISABLE TRIGGER mcp_tokens_fixed_lifetime');
+    $owner->prepare("UPDATE mcp_tokens SET created_at = created_at - ?::interval, expires_at = expires_at - ?::interval WHERE id = ?")->execute([$interval, $interval, $id]);
+    $owner->exec('ALTER TABLE mcp_tokens ENABLE TRIGGER mcp_tokens_fixed_lifetime');
+    $owner->commit();
 }
 function refused(callable $fn, string $words): bool
 {

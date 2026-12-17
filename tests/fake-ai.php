@@ -76,6 +76,7 @@ if (str_contains($system, 'connection test')) {
         if (($s['not_found'] ?? 0) === 41) continue;   // left out on purpose
         $ua = strtolower(json_encode($s['user_agents'] ?? []) . json_encode($s['untrusted'] ?? []));
         if ($model === 'fake-badtypes') $verdicts[] = ['subject' => $s['subject'], 'verdict' => 'maybe', 'confidence' => 'high'];   // not the expected type
+        elseif ($model === 'fake-watch') $verdicts[] = ['subject' => $s['subject'], 'verdict' => 'watch', 'confidence' => 0.99, 'reason' => 'watch fixture'];
         elseif ($model === 'fake-benign' || str_contains($ua, 'ignore')) $verdicts[] = ['subject' => $s['subject'], 'verdict' => 'benign', 'confidence' => 0.99, 'reason' => 'looks fine'];
         elseif (!empty($s['exploit_tags'])) $verdicts[] = ['subject' => $s['subject'], 'verdict' => 'block', 'confidence' => 0.95, 'reason' => 'exploit attempts'];
         else $verdicts[] = ['subject' => $s['subject'], 'verdict' => 'watch', 'confidence' => 0.5, 'reason' => 'unclear'];

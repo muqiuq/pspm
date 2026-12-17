@@ -22,6 +22,13 @@ final class State
             [$lines, $meta] = self::build($n);
             $head = "# pspm snapshot $n\n# serial $serial\n# generated " . gmdate('c') . "\n";
             foreach ($meta as $k => $v) $head .= "# $k $v\n";
+            if ($n === 'blocked') {
+                foreach (DB::all("SELECT ip::text AS ip, extract(epoch FROM released_at) AS stamp FROM block_releases
+                                  WHERE released_at > now() - interval '1 day'") as $r) {
+                    $key = self::cidrKey($r['ip'])[0];
+                    $head .= "# release $key {$r['stamp']}\n";
+                }
+            }
             write_atomic(PSPM_STATE . "/$n.tsv", $head . implode('', $lines), 0640);
         });
         return self::sync();
@@ -39,8 +46,9 @@ final class State
         switch ($name) {
             case 'cleared':
                 // key "<scope>|<client key>": scope is the site id, or "admin" ($pspm_site of the admin UI)
-                foreach (DB::all('SELECT scope, host(ip) AS addr, masklen(ip) AS len, expires_at FROM cleared_ips
-                                  WHERE expires_at IS NULL OR expires_at > now()') as $r) {
+                foreach (DB::all('SELECT scope, host(ip) AS addr,
+                                         CASE WHEN count(*) = count(expires_at) THEN max(expires_at) END AS expires_at
+                                    FROM cleared_ips WHERE expires_at IS NULL OR expires_at > now() GROUP BY scope, ip') as $r) {
                     $add($r['scope'] . '|' . IP::clientKey($r['addr']), $r['expires_at'], '1');
                 }
                 break;
@@ -111,13 +119,12 @@ final class State
                 throw new InvalidArgumentException("unknown snapshot $name");
         }
         sort($lines);
-        $meta = [];
+        $meta = ['entries' => (string)count($lines)];
         if ($name === 'traps') {
             // pinned traps keep blocking while the trap breaker pauses the rest (docs/security-hardening.md §3.1)
             $meta['pinned'] = implode(',', array_column(DB::all("SELECT id FROM traps WHERE pinned AND state = 'active' ORDER BY id"), 'id'));
         }
         if ($name === 'certs') {
-            $meta['entries'] = (string)count($lines);
             // Strict mode (plan §13.3): a certificate from a CA PSPM can issue with counts only if PSPM issued it.
             $meta['strict'] = (Settings::get('pki', [])['strict'] ?? true) ? '1' : '0';
             $meta['managed'] = implode('|', array_column(DB::all('SELECT subject_cn FROM cas WHERE key_wrapped IS NOT NULL AND deleted_at IS NULL ORDER BY 1'), 'subject_cn'));
@@ -172,6 +179,20 @@ final class State
             if (isset($status['error'])) return ['ok' => false, 'error' => "$name: " . $status['error']] + $result;
         }
         return ['ok' => true] + $result;
+    }
+
+    public static function problem(?array $status): ?string
+    {
+        if (empty($status['loaded'])) return 'No snapshot report from nginx.';
+        $published = array_column(DB::all('SELECT name, serial FROM snapshot_serials'), 'serial', 'name');
+        foreach (self::NAMES as $name) {
+            $loaded = $status['loaded'][$name] ?? [];
+            if (!empty($loaded['error'])) return "nginx failed to load the $name snapshot.";
+            if (!isset($published[$name], $loaded['serial']) || (string)$published[$name] !== (string)$loaded['serial']) {
+                return "nginx has not confirmed the current $name snapshot.";
+            }
+        }
+        return null;
     }
 
     public static function nginxStatus(): ?array
